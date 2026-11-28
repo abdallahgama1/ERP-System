@@ -99,7 +99,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const b2 = await app.inject({
       method: "POST",
       url: "/api/branches",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `setup-b2-${randomUUID()}` },
       payload: { name: "Alexandria Store", branchType: "retail", location: "Alex" },
     });
     expect(b2.statusCode).toBe(201);
@@ -108,7 +108,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const prod = await app.inject({
       method: "POST",
       url: "/api/products",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `setup-prod-${randomUUID()}` },
       payload: {
         sku: "B1-ITEM-01",
         barcode: "6220000111222",
@@ -124,7 +124,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const cust = await app.inject({
       method: "POST",
       url: "/api/customers",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `setup-cust-${randomUUID()}` },
       payload: { name: "Nile Trading", taxNumber: "100-200-300" },
     });
     expect(cust.statusCode).toBe(201);
@@ -244,7 +244,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const termRes = await app.inject({
       method: "POST",
       url: "/api/pos/terminals",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `term-${randomUUID()}` },
       payload: { branchId: hqBranchId, code: "POS-B1", name: "Register B1" },
     });
     expect(termRes.statusCode).toBe(201);
@@ -253,7 +253,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const shiftRes = await app.inject({
       method: "POST",
       url: "/api/pos/shifts/open",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `shift-${randomUUID()}` },
       payload: { terminalId, openingFloat: 500 },
     });
     expect(shiftRes.statusCode).toBe(201);
@@ -466,11 +466,12 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
   });
 
   it("3. enforces normalized natural-key unique constraints with EN/AR 409 errors and soft DUPLICATE_TAX_NUMBER_WARNING with confirmDuplicate override", async () => {
+    const withKey = () => ({ ...adminHeaders, "idempotency-key": `t3-${randomUUID()}` });
     // 3A. Branch name normalized case/whitespace uniqueness -> 409 DUPLICATE_BRANCH_NAME
     const dupBranchName = await app.inject({
       method: "POST",
       url: "/api/branches",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "  alexandria store  ", location: "Alex 2" },
     });
     expect(dupBranchName.statusCode).toBe(409);
@@ -481,7 +482,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const dupSku = await app.inject({
       method: "POST",
       url: "/api/products",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { sku: "  b1-item-01 ", name: "Another Name" },
     });
     expect(dupSku.statusCode).toBe(409);
@@ -489,7 +490,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const dupBarcode = await app.inject({
       method: "POST",
       url: "/api/products",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { sku: "B1-ITEM-02", barcode: " 6220000111222 ", name: "Dup Barcode Product" },
     });
     expect(dupBarcode.statusCode).toBe(409);
@@ -500,13 +501,13 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const emptyBc1 = await app.inject({
       method: "POST",
       url: "/api/products",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { sku: "B1-NOBC-1", barcode: null, name: "No Barcode 1" },
     });
     const emptyBc2 = await app.inject({
       method: "POST",
       url: "/api/products",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { sku: "B1-NOBC-2", barcode: "", name: "No Barcode 2" },
     });
     expect(emptyBc1.statusCode).toBe(201);
@@ -516,7 +517,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const dupCustTax = await app.inject({
       method: "POST",
       url: "/api/customers",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "Nile Trading Branch 2", taxNumber: " 100-200-300 " },
     });
     expect(dupCustTax.statusCode).toBe(409);
@@ -527,7 +528,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const overrideCust = await app.inject({
       method: "POST",
       url: "/api/customers",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "Nile Trading Branch 2", taxNumber: "100-200-300", confirmDuplicate: true },
     });
     expect(overrideCust.statusCode).toBe(201);
@@ -536,7 +537,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const v1 = await app.inject({
       method: "POST",
       url: "/api/vendors",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "Delta Supply", taxNumber: "999-888-777" },
     });
     expect(v1.statusCode).toBe(201);
@@ -544,7 +545,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const dupVendTax = await app.inject({
       method: "POST",
       url: "/api/vendors",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "Delta Supply Division 2", taxNumber: "999-888-777" },
     });
     expect(dupVendTax.statusCode).toBe(409);
@@ -553,7 +554,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const overrideVend = await app.inject({
       method: "POST",
       url: "/api/vendors",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { name: "Delta Supply Division 2", taxNumber: "999-888-777", confirmDuplicate: true },
     });
     expect(overrideVend.statusCode).toBe(201);
@@ -562,14 +563,14 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const cc1 = await app.inject({
       method: "POST",
       url: "/api/accounting/cost-centers",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { code: "CC-01", name: "Operations" },
     });
     expect(cc1.statusCode).toBe(201);
     const ccDup = await app.inject({
       method: "POST",
       url: "/api/accounting/cost-centers",
-      headers: adminHeaders,
+      headers: withKey(),
       payload: { code: "CC-02", name: " operations " },
     });
     expect(ccDup.statusCode).toBe(409);
@@ -665,7 +666,7 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     const createRes = await app.inject({
       method: "POST",
       url: "/api/branches",
-      headers: adminHeaders,
+      headers: { ...adminHeaders, "idempotency-key": `t5-ephemeral-${randomUUID()}` },
       payload: { name: "Ephemeral Branch", branchType: "retail" },
     });
     expect(createRes.statusCode).toBe(201);
@@ -919,5 +920,146 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     expect(syncDifferentKey.json().results[0].status).toBe("deduplicated");
     expect(syncDifferentKey.json().results[0].receipt.invoiceId).toBe(syncedInvoiceId);
     expect((await db.select({ id: salesInvoices.id }).from(salesInvoices)).length).toBe(1);
+  });
+
+  it("8. enforces IDEMPOTENCY_REQUIRED ON by default across every category (financial post, auto-coded create, dryRun=false vs dryRun=true import) with EN/AR 400 IDEMPOTENCY_KEY_REQUIRED", async () => {
+    // Explicitly unset env var to prove the CODE default is ON (true)
+    delete process.env.IDEMPOTENCY_REQUIRED;
+
+    const assertMissingKeyRejected = (res: { statusCode: number; json: () => Record<string, unknown> }) => {
+      expect(res.statusCode).toBe(400);
+      const body = res.json() as { code?: string; details?: { messageEn?: string; messageAr?: string } };
+      expect(body.code).toBe("IDEMPOTENCY_KEY_REQUIRED");
+      expect(body.details?.messageEn).toContain("Idempotency-Key");
+      expect(body.details?.messageAr).toBeTruthy();
+    };
+
+    // Category A: Financial posts
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/sales-invoices",
+        headers: adminHeaders,
+        payload: {
+          customerId,
+          branchId: hqBranchId,
+          dueDate: new Date(Date.now() + 7 * 86400_000).toISOString(),
+          lines: [{ productId, description: "No Key", quantity: 1, unitPrice: 100, taxRate: 14 }],
+        },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/received-payments",
+        headers: adminHeaders,
+        payload: { customerId, branchId: hqBranchId, amount: 100, paymentMethod: "Cash", allocations: [] },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/accounting/journal-entries",
+        headers: adminHeaders,
+        payload: {
+          entryDate: new Date().toISOString().slice(0, 10),
+          memo: "Missing key JE",
+          lines: [
+            { accountId: cashAccountId, debit: 10, credit: 0 },
+            { accountId: revenueAccountId, debit: 0, credit: 10 },
+          ],
+        },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/pos/checkout",
+        headers: adminHeaders,
+        payload: {
+          terminalId: randomUUID(),
+          shiftId: randomUUID(),
+          lines: [{ productId, quantity: 1, unitPrice: 100, taxRate: 0 }],
+          tenders: [{ method: "cash", amount: 100 }],
+        },
+      })
+    );
+
+    // Category B: Auto-coded creates
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/branches",
+        headers: adminHeaders,
+        payload: { name: "No Key Branch", branchType: "retail" },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/customers",
+        headers: adminHeaders,
+        payload: { name: "No Key Customer" },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/vendors",
+        headers: adminHeaders,
+        payload: { name: "No Key Vendor" },
+      })
+    );
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/products",
+        headers: adminHeaders,
+        payload: { sku: "NO-KEY-SKU", name: "No Key Product", sellingPrice: 10 },
+      })
+    );
+
+    // Category C: Imports — dryRun=true allowed without key, dryRun=false rejected without key
+    const custDryRun = await app.inject({
+      method: "POST",
+      url: "/api/imports/customers",
+      headers: adminHeaders,
+      payload: { dryRun: true, csv: "code,name\nCUS-CAT-1,Category Dry Customer\n" },
+    });
+    expect(custDryRun.statusCode).toBe(200);
+
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/imports/customers",
+        headers: adminHeaders,
+        payload: { dryRun: false, csv: "code,name\nCUS-CAT-1,Category Dry Customer\n" },
+      })
+    );
+
+    const obDryRun = await app.inject({
+      method: "POST",
+      url: "/api/imports/opening-balances",
+      headers: adminHeaders,
+      payload: {
+        dryRun: true,
+        cutoverDate: new Date().toISOString().slice(0, 10),
+        trialBalanceCsv: "account_code,debit,credit,memo\n1000,100,0,OB\n3000,0,100,OB\n",
+      },
+    });
+    expect(obDryRun.statusCode).toBe(200);
+
+    assertMissingKeyRejected(
+      await app.inject({
+        method: "POST",
+        url: "/api/imports/opening-balances",
+        headers: adminHeaders,
+        payload: {
+          dryRun: false,
+          cutoverDate: new Date().toISOString().slice(0, 10),
+          trialBalanceCsv: "account_code,debit,credit,memo\n1000,100,0,OB\n3000,0,100,OB\n",
+        },
+      })
+    );
   });
 });

@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { sql } from "drizzle-orm";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env") });
 
@@ -28,7 +29,7 @@ describe.skipIf(!testDbUrl)("R6 Back-Office Offset Pagination & Server-Side Sear
 
   beforeAll(async () => {
     const { buildApp } = await import("../../src/app.ts");
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
     await app.ready();
 
     const expectedDb = new URL(testDbUrl!).pathname.replace(/^\//, "");

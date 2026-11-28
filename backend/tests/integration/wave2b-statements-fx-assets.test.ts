@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type { AppDatabase } from "../../src/db/index.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -55,7 +56,7 @@ describeWithDb("Wave 2B Integration: Cash Flow, VAT Return, Comparative P&L, Yea
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
     await resetTestDatabase(db);
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
 
     const signup = await app.inject({
       method: "POST",

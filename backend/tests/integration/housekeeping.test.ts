@@ -2,6 +2,7 @@ import "dotenv/config";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { eq, sql } from "drizzle-orm";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 if (testDbUrl) {
@@ -13,7 +14,7 @@ describe.skipIf(!testDbUrl)("F10 — PostgreSQL advisory-locked housekeeping job
 
   beforeAll(async () => {
     const { buildApp } = await import("../../src/app.ts");
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
     await app.ready();
 
     const expectedDb = new URL(testDbUrl!).pathname.replace(/^\//, "");

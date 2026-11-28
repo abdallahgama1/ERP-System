@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { eq, sql } from "drizzle-orm";
 import { einvoiceSubmissions, notifications, salesInvoices } from "../../drizzle/schema.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 if (testDbUrl) {
@@ -23,7 +24,7 @@ describe.skipIf(!testDbUrl)("POS Register, Hybrid PIN, Offline Sync, ETA Egypt &
 
   beforeAll(async () => {
     const { buildApp } = await import("../../src/app.ts");
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
     await app.ready();
 
     const expectedDb = new URL(testDbUrl!).pathname.replace(/^\//, "");

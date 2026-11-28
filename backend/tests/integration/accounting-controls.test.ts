@@ -5,6 +5,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type { AppDatabase } from "../../src/db/index.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -52,7 +53,7 @@ describeWithDb("Accounting Controls: VAT POS Returns, Subledger Reconciliation, 
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
     await resetTestDatabase(db);
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
 
     const adminSignup = await app.inject({
       method: "POST",

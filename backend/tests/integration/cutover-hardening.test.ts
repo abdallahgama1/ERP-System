@@ -6,6 +6,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { eq, sql } from "drizzle-orm";
 import type { AppDatabase } from "../../src/db/index.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 import {
   auditLogs,
   bankStatementLines,
@@ -118,7 +119,7 @@ describeWithDb("Cutover Hardening: Reversal Blockers, Re-Import Semantics, 10k B
     const { assertTestDatabaseName } = await import("../helpers/db-reset.ts");
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
-    app = await buildApp({ logger: false, enableRateLimit: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false, enableRateLimit: false }));
   });
 
   afterAll(async () => {

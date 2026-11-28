@@ -7,6 +7,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type { AppDatabase } from "../../src/db/index.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -82,7 +83,7 @@ describeWithDb("Production hardening integration suite", () => {
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
     await resetTestDatabase(db);
-    app = await buildApp({ logger: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
 
     adminEmail = "hardening-admin@test.local";
     adminPassword = "AdminPassword123!";
@@ -178,7 +179,7 @@ describeWithDb("Production hardening integration suite", () => {
     process.env.AUTH_RATE_LIMIT_WINDOW_MS = "60000";
     process.env.AUTH_LOCKOUT_MAX_ATTEMPTS = "50";
     const { buildApp } = await import("../../src/app.ts");
-    const rateLimitedApp = await buildApp({ logger: false, enableRateLimit: true });
+    const rateLimitedApp = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false, enableRateLimit: true }));
     try {
       for (let i = 0; i < 3; i++) {
         const res = await rateLimitedApp.inject({
@@ -455,10 +456,10 @@ describeWithDb("Production hardening integration suite", () => {
   it("5. emits hardened security headers, enforces CORS allow-list, and sets HttpOnly/SameSite/Secure session cookies", async () => {
     process.env.COOKIE_SECURE = "true";
     const { buildApp } = await import("../../src/app.ts");
-    const hardenedApp = await buildApp({
+    const hardenedApp = attachDefaultIdempotencyKeyToInject(await buildApp({
       logger: false,
       corsOrigin: "https://erp.example.com,https://admin.example.com",
-    });
+    }));
 
     try {
       // Allowed origin gets exact CORS header + security headers

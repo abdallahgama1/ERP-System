@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 dotenv.config({ path: path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env") });
 
@@ -23,7 +24,7 @@ describe.skipIf(!testDbUrl)(
 
     beforeAll(async () => {
       const { buildApp } = await import("../../src/app.ts");
-      app = await buildApp({ logger: false });
+      app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
       await app.ready();
 
       const { getDb } = await import("../../src/db/index.ts");

@@ -11,6 +11,7 @@ import { sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { AppDatabase } from "../../src/db/index.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -390,7 +391,7 @@ describeWithDb("Production Ops: Backup Freshness API, Metrics Gauges & Smoke Tes
     const { assertTestDatabaseName } = await import("../helpers/db-reset.ts");
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
-    app = await buildApp({ logger: false, enableRateLimit: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false, enableRateLimit: false }));
   });
 
   afterAll(async () => {
@@ -758,7 +759,7 @@ describeWithDb("Production Ops: Backup Freshness API, Metrics Gauges & Smoke Tes
 
     // Run scripts/smoke-test.mjs over real HTTP
     const { buildApp } = await import("../../src/app.ts");
-    const liveApp = await buildApp({ logger: false, enableRateLimit: false });
+    const liveApp = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false, enableRateLimit: false }));
     const address = await liveApp.listen({ port: 0, host: "127.0.0.1" });
     try {
       const smokeUrl = pathToFileURL(path.resolve(__dirname, "../../../scripts/smoke-test.mjs")).href;

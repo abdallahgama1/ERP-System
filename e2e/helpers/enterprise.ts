@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { expect, type APIResponse, type Locator, type Page } from "@playwright/test";
 import { apiRequest, BASE_URL, csrfHeaders } from "./auth";
 
@@ -213,7 +213,10 @@ export async function uploadAttachmentApi(
   opts: UploadAttachmentOptions
 ): Promise<APIResponse> {
   return page.request.post("/api/attachments", {
-    headers: csrfHeaders(opts.origin ?? BASE_URL),
+    headers: {
+      ...csrfHeaders(opts.origin ?? BASE_URL),
+      "Idempotency-Key": randomUUID(),
+    },
     multipart: {
       entityType: opts.entityType,
       entityId: opts.entityId,

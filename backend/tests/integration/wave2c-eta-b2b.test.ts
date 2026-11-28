@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { eq, sql } from "drizzle-orm";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VALID_CMS_DER_SIG_B64 =
@@ -23,7 +24,7 @@ describe.skipIf(!testDbUrl)(
 
     beforeAll(async () => {
       const { buildApp } = await import("../../src/app.ts");
-      app = await buildApp({ logger: false });
+      app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false }));
       await app.ready();
 
       const expectedDb = new URL(testDbUrl!).pathname.replace(/^\//, "");

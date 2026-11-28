@@ -7,6 +7,7 @@ import type { FastifyInstance } from "fastify";
 import { eq } from "drizzle-orm";
 import type { AppDatabase } from "../../src/db/index.ts";
 import { customers, salesInvoices } from "../../drizzle/schema.ts";
+import { attachDefaultIdempotencyKeyToInject } from "../helpers/idempotent-inject.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.resolve(__dirname, "../../.env") });
@@ -55,7 +56,7 @@ describeWithDb("Go-Live Cutover CSV Imports, Reconciliation, Exclusions & Contro
     const { assertTestDatabaseName } = await import("../helpers/db-reset.ts");
     db = getDb();
     await assertTestDatabaseName(db, testDbUrl);
-    app = await buildApp({ logger: false, enableRateLimit: false });
+    app = attachDefaultIdempotencyKeyToInject(await buildApp({ logger: false, enableRateLimit: false }));
   });
 
   afterAll(async () => {
