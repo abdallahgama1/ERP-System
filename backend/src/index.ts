@@ -1,9 +1,11 @@
 import { buildApp } from "./app.ts";
+import { ensureSeededDefaults } from "./auth/permissions.ts";
 import { DEV_COOKIE_SECRET_PLACEHOLDER, env, resolveMfaEncryptionKey } from "./config.ts";
 import { checkDatabaseConnection, closeDatabase, getDb, isDatabaseConfigured } from "./db/index.ts";
 import { createModuleLogger } from "./logging/logger.ts";
 import { flushBackendSentry, initBackendSentry } from "./observability/sentry.ts";
 import { processPendingEtaSubmissions } from "./services/einvoicing.service.ts";
+import { ensureAccountingDefaultsForAllCompanies } from "./services/gl.service.ts";
 import { runHousekeeping } from "./services/housekeeping.service.ts";
 import { runOverdueSweep } from "./services/overdue-sweep.service.ts";
 
@@ -71,6 +73,13 @@ async function start(): Promise<void> {
       log.warn({ error: status.error }, "Could not reach PostgreSQL at startup");
     } else {
       log.info("Connected to PostgreSQL cleanly");
+      try {
+        await ensureSeededDefaults(getDb());
+        const companyCount = await ensureAccountingDefaultsForAllCompanies(getDb());
+        log.info({ companyCount }, "Verified baseline accounting defaults at startup");
+      } catch (err) {
+        log.warn({ err }, "Failed to pre-warm accounting defaults at startup");
+      }
       const safeSweep = () => {
         void runOverdueSweep(getDb())
           .then((res) => {

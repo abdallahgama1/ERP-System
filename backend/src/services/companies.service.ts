@@ -37,6 +37,7 @@ import type { AuthUser } from "../auth/sessions.ts";
 import { AppError, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { parseOrThrow } from "./stock-locks.ts";
+import { invalidateAccountingDefaultsCache } from "./gl.service.ts";
 
 const uuidParamSchema = z.string().uuid("Invalid UUID parameter");
 
@@ -523,6 +524,7 @@ export async function deleteCompany(
     });
   });
 
+  invalidateAccountingDefaultsCache(companyId);
   return { ok: true };
 }
 

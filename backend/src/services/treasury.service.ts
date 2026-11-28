@@ -26,7 +26,12 @@ import {
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { assertCostCenterInCompany } from "./cost-centers.service.ts";
-import { ensureAccountingDefaults, getGlAccountMap, postJournalEntry } from "./gl.service.ts";
+import {
+  ensureAccountingDefaults,
+  getGlAccountMap,
+  invalidateAccountingDefaultsCache,
+  postJournalEntry,
+} from "./gl.service.ts";
 import { actorCompanyId, assertBranchInCompany, type RequestActor } from "./stock-locks.ts";
 
 export interface ParsedStatementRow {
@@ -352,6 +357,7 @@ export async function createTreasuryAccount(
         })
         .returning();
       glAccountId = createdGl.id;
+      invalidateAccountingDefaultsCache(companyId);
     }
 
     const [created] = await tx

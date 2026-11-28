@@ -70,6 +70,7 @@ import {
   ensureAccountingDefaults,
   getAccountingSetupHealth,
   getGlAccountMap,
+  invalidateAccountingDefaultsCache,
   postJournalEntry,
 } from "./gl.service.ts";
 import { actorCompanyId, applyBranchStockMovement, type RequestActor } from "./stock-locks.ts";
@@ -650,6 +651,7 @@ async function importChartOfAccounts(
     });
   });
 
+  invalidateAccountingDefaultsCache(companyId);
   const liveHealth = await getAccountingSetupHealth(db, actor);
 
   return {

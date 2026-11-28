@@ -39,63 +39,59 @@ export async function nextDocNumber(
 ): Promise<string> {
   const effectiveCompanyId = companyId || DEFAULT_COMPANY_ID;
   const scopeKey = branchId ? `branch:${branchId}` : "company";
-  const rows = await tx.execute<{
-    id: string;
+
+  // Single atomic UPDATE ... RETURNING acquires the row lock and advances next_number in 1 round-trip.
+  // Because it executes inside the caller's transaction, any rollback restores next_number cleanly (gapless).
+  const updatedRows = await tx.execute<{
     prefix: string;
-    next_number: number;
+    assigned: number;
     padding: number;
   }>(sql`
-    SELECT id, prefix, next_number, padding
-    FROM document_sequences
+    UPDATE document_sequences
+    SET next_number = next_number + 1, updated_at = now()
     WHERE company_id = ${effectiveCompanyId} AND doc_type = ${docType} AND scope_key = ${scopeKey}
-    FOR UPDATE
+    RETURNING prefix, (next_number - 1)::int AS assigned, padding
   `);
 
-  let seq = rows[0];
-  if (!seq) {
-    const prefix = defaultPrefix ?? `${docType}-`;
-    const [inserted] = await tx
-      .insert(documentSequences)
-      .values({
-        companyId: effectiveCompanyId,
-        docType,
-        scopeKey,
-        branchId: branchId ?? null,
-        prefix,
-        nextNumber: 2,
-        padding: 4,
-      })
-      .onConflictDoNothing()
-      .returning();
-
-    if (inserted) {
-      return `${prefix}${String(1).padStart(4, "0")}`;
-    }
-
-    const retryRows = await tx.execute<{
-      id: string;
-      prefix: string;
-      next_number: number;
-      padding: number;
-    }>(sql`
-      SELECT id, prefix, next_number, padding
-      FROM document_sequences
-      WHERE company_id = ${effectiveCompanyId} AND doc_type = ${docType} AND scope_key = ${scopeKey}
-      FOR UPDATE
-    `);
-    if (!retryRows[0]) {
-      throw new AppError(500, `Failed to allocate document sequence for ${docType}`);
-    }
-    seq = retryRows[0];
+  const updated = updatedRows[0];
+  if (updated) {
+    return `${updated.prefix}${String(updated.assigned).padStart(updated.padding, "0")}`;
   }
 
-  const assigned = seq.next_number;
-  await tx
-    .update(documentSequences)
-    .set({ nextNumber: assigned + 1, updatedAt: new Date() })
-    .where(eq(documentSequences.id, seq.id));
+  const prefix = defaultPrefix ?? `${docType}-`;
+  const [inserted] = await tx
+    .insert(documentSequences)
+    .values({
+      companyId: effectiveCompanyId,
+      docType,
+      scopeKey,
+      branchId: branchId ?? null,
+      prefix,
+      nextNumber: 2,
+      padding: 4,
+    })
+    .onConflictDoNothing()
+    .returning();
 
-  return `${seq.prefix}${String(assigned).padStart(seq.padding, "0")}`;
+  if (inserted) {
+    return `${prefix}${String(1).padStart(4, "0")}`;
+  }
+
+  const retryRows = await tx.execute<{
+    prefix: string;
+    assigned: number;
+    padding: number;
+  }>(sql`
+    UPDATE document_sequences
+    SET next_number = next_number + 1, updated_at = now()
+    WHERE company_id = ${effectiveCompanyId} AND doc_type = ${docType} AND scope_key = ${scopeKey}
+    RETURNING prefix, (next_number - 1)::int AS assigned, padding
+  `);
+  const retried = retryRows[0];
+  if (!retried) {
+    throw new AppError(500, `Failed to allocate document sequence for ${docType}`);
+  }
+  return `${retried.prefix}${String(retried.assigned).padStart(retried.padding, "0")}`;
 }
 
 const toSnakeLower = (key: string): string =>
@@ -435,7 +431,7 @@ export async function writeAuditLog(tx: DbOrTx, input: AuditWriteInput): Promise
   const diff = computeAuditDiff(input.before ?? input.beforeJson, input.after ?? input.afterJson);
   const companyId = input.companyId || DEFAULT_COMPANY_ID;
 
-  await tx.transaction(async (innerTx) => {
+  const appendAudit = async (innerTx: DbOrTx) => {
     // Serialize audit-log hash chain appends per company until the outer transaction commits
     await innerTx.execute(sql`SELECT pg_advisory_xact_lock(749208, hashtext(${companyId}))`);
 
@@ -494,5 +490,12 @@ export async function writeAuditLog(tx: DbOrTx, input: AuditWriteInput): Promise
       entryHash,
       createdAt,
     });
-  });
+  };
+
+  // Avoid redundant SAVEPOINT / RELEASE SAVEPOINT round-trips when already executing inside a PgTransaction
+  if (typeof (tx as { rollback?: unknown }).rollback === "function") {
+    await appendAudit(tx);
+  } else {
+    await tx.transaction(appendAudit);
+  }
 }

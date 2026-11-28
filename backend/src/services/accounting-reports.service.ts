@@ -55,6 +55,12 @@ export interface ReportFilter {
   limit?: number;
 }
 
+interface InternalReportContext {
+  skipEnsureDefaults?: boolean;
+  preloadedAccounts?: Array<typeof chartOfAccounts.$inferSelect>;
+  preloadedGlMap?: Awaited<ReturnType<typeof getGlAccountMap>>;
+}
+
 function buildEntryConditions(actor: RequestActor, filter: ReportFilter): SQL[] {
   const companyId = actorCompanyId(actor);
   const conds: SQL[] = [
@@ -86,14 +92,23 @@ function buildEntryConditions(actor: RequestActor, filter: ReportFilter): SQL[] 
 /**
  * Single-pass PostgreSQL GROUP BY aggregation for Trial Balance.
  */
-export async function getTrialBalance(db: AppDatabase, actor: RequestActor, filter: ReportFilter) {
+export async function getTrialBalance(
+  db: AppDatabase,
+  actor: RequestActor,
+  filter: ReportFilter,
+  internalCtx?: InternalReportContext
+) {
   const companyId = actorCompanyId(actor);
-  await ensureAccountingDefaults(db, companyId);
-  const accounts = await db
-    .select()
-    .from(chartOfAccounts)
-    .where(eq(chartOfAccounts.companyId, companyId))
-    .orderBy(asc(chartOfAccounts.code));
+  if (!internalCtx?.skipEnsureDefaults) {
+    await ensureAccountingDefaults(db, companyId);
+  }
+  const accounts =
+    internalCtx?.preloadedAccounts ??
+    (await db
+      .select()
+      .from(chartOfAccounts)
+      .where(eq(chartOfAccounts.companyId, companyId))
+      .orderBy(asc(chartOfAccounts.code)));
   const conds = buildEntryConditions(actor, filter);
 
   const grouped = await db
@@ -177,20 +192,38 @@ function summarizePnlFromTrialBalance(tb: Awaited<ReturnType<typeof getTrialBala
 }
 
 export async function getProfitAndLoss(db: AppDatabase, actor: RequestActor, filter: ReportFilter) {
-  const currentTb = await getTrialBalance(db, actor, { ...filter, excludeClosingEntries: true });
+  const companyId = actorCompanyId(actor);
+  await ensureAccountingDefaults(db, companyId);
+  const accounts = await db
+    .select()
+    .from(chartOfAccounts)
+    .where(eq(chartOfAccounts.companyId, companyId))
+    .orderBy(asc(chartOfAccounts.code));
+
+  const currentTb = await getTrialBalance(
+    db,
+    actor,
+    { ...filter, excludeClosingEntries: true },
+    { skipEnsureDefaults: true, preloadedAccounts: accounts }
+  );
   const current = summarizePnlFromTrialBalance(currentTb);
 
   if (!filter.compareFromDate && !filter.compareToDate) {
     return current;
   }
 
-  const priorTb = await getTrialBalance(db, actor, {
-    branchId: filter.branchId,
-    costCenterId: filter.costCenterId,
-    fromDate: filter.compareFromDate,
-    toDate: filter.compareToDate,
-    excludeClosingEntries: true,
-  });
+  const priorTb = await getTrialBalance(
+    db,
+    actor,
+    {
+      branchId: filter.branchId,
+      costCenterId: filter.costCenterId,
+      fromDate: filter.compareFromDate,
+      toDate: filter.compareToDate,
+      excludeClosingEntries: true,
+    },
+    { skipEnsureDefaults: true, preloadedAccounts: accounts }
+  );
   const prior = summarizePnlFromTrialBalance(priorTb);
   const priorByAcct = new Map<string, number>();
   for (const r of [...prior.revenueAccounts, ...prior.expenseAccounts]) {
@@ -360,12 +393,17 @@ export async function getCashFlowStatement(
   }
 
   // Period movements (excluding year_end_close sweeps, which are zero-sum between P&L and Equity)
-  const periodTb = await getTrialBalance(db, actor, {
-    branchId: filter.branchId,
-    fromDate: filter.fromDate,
-    toDate: filter.toDate,
-    excludeClosingEntries: true,
-  });
+  const periodTb = await getTrialBalance(
+    db,
+    actor,
+    {
+      branchId: filter.branchId,
+      fromDate: filter.fromDate,
+      toDate: filter.toDate,
+      excludeClosingEntries: true,
+    },
+    { skipEnsureDefaults: true, preloadedAccounts: accounts }
+  );
 
   let periodCashDelta = 0;
   let netIncome = 0;
@@ -511,11 +549,14 @@ export async function getCashFlowStatement(
 export async function getVatReturnSummary(
   db: AppDatabase,
   actor: RequestActor,
-  filter: ReportFilter
+  filter: ReportFilter,
+  internalCtx?: InternalReportContext
 ): Promise<VatReturnReportDto> {
   const companyId = actorCompanyId(actor);
-  await ensureAccountingDefaults(db, companyId);
-  const glMap = await getGlAccountMap(db, companyId);
+  if (!internalCtx?.skipEnsureDefaults) {
+    await ensureAccountingDefaults(db, companyId);
+  }
+  const glMap = internalCtx?.preloadedGlMap ?? (await getGlAccountMap(db, companyId));
 
   const fromDt = filter.fromDate ? new Date(filter.fromDate) : undefined;
   const toDt = filter.toDate ? new Date(filter.toDate) : undefined;
@@ -631,12 +672,17 @@ export async function getVatReturnSummary(
       .from(expenseClaimLines)
       .innerJoin(expenseClaims, eq(expenseClaims.id, expenseClaimLines.claimId))
       .where(and(...expConds)),
-    getTrialBalance(db, actor, {
-      branchId: filter.branchId,
-      fromDate: filter.fromDate,
-      toDate: filter.toDate,
-      excludeClosingEntries: true,
-    }),
+    getTrialBalance(
+      db,
+      actor,
+      {
+        branchId: filter.branchId,
+        fromDate: filter.fromDate,
+        toDate: filter.toDate,
+        excludeClosingEntries: true,
+      },
+      { skipEnsureDefaults: true, preloadedAccounts: internalCtx?.preloadedAccounts }
+    ),
   ]);
 
   const outputMap = new Map<number, { taxable: number; vat: number; docs: Set<string> }>();
@@ -856,7 +902,19 @@ export async function getSubledgerReconciliation(
 ): Promise<SubledgerReconciliationReportDto> {
   const companyId = actorCompanyId(actor);
   await ensureAccountingDefaults(db, companyId);
-  const glMap = await getGlAccountMap(db, companyId);
+  const [glMap, coaRows] = await Promise.all([
+    getGlAccountMap(db, companyId),
+    db
+      .select()
+      .from(chartOfAccounts)
+      .where(eq(chartOfAccounts.companyId, companyId))
+      .orderBy(asc(chartOfAccounts.code)),
+  ]);
+  const sharedCtx: InternalReportContext = {
+    skipEnsureDefaults: true,
+    preloadedAccounts: coaRows,
+    preloadedGlMap: glMap,
+  };
 
   const [
     tb,
@@ -873,10 +931,9 @@ export async function getSubledgerReconciliation(
     faRows,
     treasuryRows,
     stmtRows,
-    coaRows,
   ] = await Promise.all([
-    getTrialBalance(db, actor, { asOfDate: filter.asOfDate, branchId: filter.branchId }),
-    getVatReturnSummary(db, actor, { toDate: filter.asOfDate, branchId: filter.branchId }),
+    getTrialBalance(db, actor, { asOfDate: filter.asOfDate, branchId: filter.branchId }, sharedCtx),
+    getVatReturnSummary(db, actor, { toDate: filter.asOfDate, branchId: filter.branchId }, sharedCtx),
     db
       .select({
         totalAmount: salesInvoices.totalAmount,
@@ -1003,10 +1060,6 @@ export async function getSubledgerReconciliation(
       .from(bankStatementLines)
       .where(eq(bankStatementLines.companyId, companyId))
       .groupBy(bankStatementLines.treasuryAccountId),
-    db
-      .select()
-      .from(chartOfAccounts)
-      .where(eq(chartOfAccounts.companyId, companyId)),
   ]);
 
   const tbById = new Map(tb.rows.map((r) => [r.accountId, r]));

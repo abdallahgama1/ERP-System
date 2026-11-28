@@ -34,7 +34,11 @@ import {
   taxCodes,
   taxonomyItems,
 } from "../../drizzle/schema.ts";
-import { DEFAULT_COA } from "../services/gl.service.ts";
+import {
+  DEFAULT_COA,
+  markAccountingDefaultsEnsured,
+  resetAccountingDefaultsCache,
+} from "../services/gl.service.ts";
 
 export { DEFAULT_PERMISSION_MATRIX, PERMISSION_MODULES };
 export type { AppRole, ModulePermission, PermissionAction, PermissionMap, PermissionModule, RolePermissionMatrix };
@@ -47,6 +51,7 @@ let defaultsBackfilledOnce = false;
 
 export function resetSeededDefaultsCache(): void {
   defaultsBackfilledOnce = false;
+  resetAccountingDefaultsCache();
 }
 
 const DEFAULT_APPROVAL_RULES: Array<{
@@ -447,6 +452,7 @@ export async function seedCompanyDefaults(
     )
     .onConflictDoNothing();
 
+  markAccountingDefaultsEnsured(companyId);
   return defaultBranchId;
 }
 

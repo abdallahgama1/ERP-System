@@ -32,7 +32,7 @@ import type { DbOrTx } from "../auth/permissions.ts";
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { groupByKey } from "./query-helpers.ts";
-import { actorCompanyId, assertBranchInCompany, type RequestActor } from "./stock-locks.ts";
+import { actorCompanyId, assertBranchesInCompany, type RequestActor } from "./stock-locks.ts";
 
 interface DefaultAccountDef {
   code: string;
@@ -78,19 +78,55 @@ export function defaultNormalBalance(accountType: AccountTypeShared): NormalBala
 }
 
 /**
+ * Per-company, per-process guard tracking companies whose baseline accounting
+ * defaults (COA, GL mappings, base currency, current+next calendar fiscal years)
+ * have already been verified/seeded in PostgreSQL.
+ *
+ * Invalidated whenever Chart of Accounts or GL account mappings are mutated,
+ * and resettable in tests via `resetAccountingDefaultsCache()`.
+ */
+const accountingDefaultsEnsuredCompanies = new Set<string>();
+
+export function invalidateAccountingDefaultsCache(companyId?: string): void {
+  if (companyId) {
+    accountingDefaultsEnsuredCompanies.delete(companyId);
+  } else {
+    accountingDefaultsEnsuredCompanies.clear();
+  }
+}
+
+export function resetAccountingDefaultsCache(): void {
+  accountingDefaultsEnsuredCompanies.clear();
+}
+
+export function markAccountingDefaultsEnsured(companyId: string): void {
+  if (companyId) {
+    accountingDefaultsEnsuredCompanies.add(companyId);
+  }
+}
+
+/**
  * Seeds default Chart of Accounts, GL account mappings, base currency,
- * and open fiscal calendar periods idempotently inside any DB transaction.
+ * and open fiscal calendar periods idempotently using set-based inserts.
+ *
+ * Guarded by a per-company, per-process cache so warm read/write paths perform
+ * zero redundant seeding queries. Pass `{ force: true }` to bypass the cache.
  */
 export async function ensureAccountingDefaults(
   tx: DbOrTx,
-  companyId: string = DEFAULT_COMPANY_ID
+  companyId: string = DEFAULT_COMPANY_ID,
+  options: { force?: boolean } = {}
 ): Promise<void> {
   const effectiveCompanyId = companyId || DEFAULT_COMPANY_ID;
+  if (!options.force && accountingDefaultsEnsuredCompanies.has(effectiveCompanyId)) {
+    return;
+  }
 
-  for (const def of DEFAULT_COA) {
-    await tx
-      .insert(chartOfAccounts)
-      .values({
+  // 1. Set-based COA insert (1 query instead of 28 sequential inserts)
+  await tx
+    .insert(chartOfAccounts)
+    .values(
+      DEFAULT_COA.map((def) => ({
         companyId: effectiveCompanyId,
         code: def.code,
         name: def.name,
@@ -98,27 +134,38 @@ export async function ensureAccountingDefaults(
         normalBalance: def.normalBalance,
         isSystem: true,
         isActive: true,
-      })
-      .onConflictDoNothing();
-  }
+      }))
+    )
+    .onConflictDoNothing();
 
   const coaRows = await tx
-    .select()
+    .select({
+      id: chartOfAccounts.id,
+      code: chartOfAccounts.code,
+      accountType: chartOfAccounts.accountType,
+    })
     .from(chartOfAccounts)
     .where(eq(chartOfAccounts.companyId, effectiveCompanyId));
   const byCode = new Map(coaRows.map((a) => [a.code, a]));
 
+  // 2. Set-based GL account mapping insert (1 query instead of 28 sequential inserts)
+  const mappingRows: Array<typeof glAccountMappings.$inferInsert> = [];
   for (const def of DEFAULT_COA) {
     if (!def.mappingKey) continue;
     const acct = byCode.get(def.code);
     // Never silently bind a mapping to an existing custom account of the wrong accountType
     if (!acct || acct.accountType !== def.accountType) continue;
-    await tx
-      .insert(glAccountMappings)
-      .values({ companyId: effectiveCompanyId, mappingKey: def.mappingKey, accountId: acct.id })
-      .onConflictDoNothing();
+    mappingRows.push({
+      companyId: effectiveCompanyId,
+      mappingKey: def.mappingKey,
+      accountId: acct.id,
+    });
+  }
+  if (mappingRows.length > 0) {
+    await tx.insert(glAccountMappings).values(mappingRows).onConflictDoNothing();
   }
 
+  // 3. Base currency (only insert if company has zero currencies)
   const existingCurrency = await tx
     .select({ code: currencies.code })
     .from(currencies)
@@ -139,10 +186,37 @@ export async function ensureAccountingDefaults(
       .onConflictDoNothing();
   }
 
+  // 4. Current + next calendar fiscal years in a single lookup
   const nowYear = new Date().getUTCFullYear();
-  for (const year of [nowYear, nowYear + 1]) {
-    await seedCalendarFiscalYear(tx, year, effectiveCompanyId);
+  const targetYears = [nowYear, nowYear + 1];
+  const targetNames = targetYears.map((y) => `FY ${y}`);
+  const existingFys = await tx
+    .select({ name: fiscalYears.name })
+    .from(fiscalYears)
+    .where(and(eq(fiscalYears.companyId, effectiveCompanyId), inArray(fiscalYears.name, targetNames)));
+  const existingFyNames = new Set(existingFys.map((r) => r.name));
+
+  for (const year of targetYears) {
+    if (!existingFyNames.has(`FY ${year}`)) {
+      await seedCalendarFiscalYear(tx, year, effectiveCompanyId);
+    }
   }
+
+  accountingDefaultsEnsuredCompanies.add(effectiveCompanyId);
+}
+
+/**
+ * Seeds baseline accounting defaults for every active company at server startup
+ * and warms the per-company in-process guard set.
+ */
+export async function ensureAccountingDefaultsForAllCompanies(db: AppDatabase): Promise<number> {
+  const rows = await db.execute<{ id: string }>(sql`SELECT id FROM companies WHERE is_active = true`);
+  for (const row of rows) {
+    if (row.id) {
+      await ensureAccountingDefaults(db, row.id);
+    }
+  }
+  return rows.length;
 }
 
 async function seedCalendarFiscalYear(
@@ -316,9 +390,14 @@ export async function assertPeriodOpen(
       id: fiscalPeriods.id,
       name: fiscalPeriods.name,
       status: fiscalPeriods.status,
-      fiscalYearId: fiscalPeriods.fiscalYearId,
+      fyName: fiscalYears.name,
+      fyStatus: fiscalYears.status,
     })
     .from(fiscalPeriods)
+    .leftJoin(
+      fiscalYears,
+      and(eq(fiscalYears.id, fiscalPeriods.fiscalYearId), eq(fiscalYears.companyId, effectiveCompanyId))
+    )
     .where(
       and(
         eq(fiscalPeriods.companyId, effectiveCompanyId),
@@ -335,13 +414,8 @@ export async function assertPeriodOpen(
     throw new AppError(400, `Fiscal period '${period.name}' is locked`, "FISCAL_PERIOD_LOCKED");
   }
 
-  const [fy] = await tx
-    .select({ name: fiscalYears.name, status: fiscalYears.status })
-    .from(fiscalYears)
-    .where(and(eq(fiscalYears.id, period.fiscalYearId), eq(fiscalYears.companyId, effectiveCompanyId)))
-    .limit(1);
-  if (fy && fy.status === "closed") {
-    throw new AppError(400, `Fiscal year '${fy.name}' is closed`, "FISCAL_YEAR_CLOSED");
+  if (period.fyStatus === "closed") {
+    throw new AppError(400, `Fiscal year '${period.fyName ?? ""}' is closed`, "FISCAL_YEAR_CLOSED");
   }
 
   return period.id;
@@ -357,7 +431,7 @@ export async function getGlAccountMap(
     .from(glAccountMappings)
     .where(eq(glAccountMappings.companyId, effectiveCompanyId));
   if (rows.length === 0) {
-    await ensureAccountingDefaults(tx, effectiveCompanyId);
+    await ensureAccountingDefaults(tx, effectiveCompanyId, { force: true });
     rows = await tx
       .select()
       .from(glAccountMappings)
@@ -381,45 +455,49 @@ export interface PostJournalEntryInput {
   createdBy?: string | null;
   lines: JournalLineSpec[];
   allowRoundingPlug?: boolean;
+  preloadedGlMap?: Record<GlMappingKey, string>;
+  skipAccountCheck?: boolean;
+  skipBranchCheck?: boolean;
 }
 
 export async function postJournalEntry(tx: DbOrTx, input: PostJournalEntryInput) {
   const effectiveCompanyId = input.companyId || DEFAULT_COMPANY_ID;
   const entryDate = input.entryDate ?? new Date();
-  const glMap = await getGlAccountMap(tx, effectiveCompanyId);
+  const glMap =
+    input.preloadedGlMap ??
+    (input.allowRoundingPlug ? await getGlAccountMap(tx, effectiveCompanyId) : undefined);
   const fiscalPeriodId = await assertPeriodOpen(tx, entryDate, effectiveCompanyId);
   const { normalizedLines } = validateAndNormalizeJournalLines(
     input.lines,
-    input.allowRoundingPlug ? glMap.rounding_variance : undefined
+    input.allowRoundingPlug ? glMap?.rounding_variance : undefined
   );
 
-  // Verify every account belongs to effectiveCompanyId
-  const distinctAccountIds = Array.from(new Set(normalizedLines.map((l) => l.accountId)));
-  const companyAccounts = await tx
-    .select({ id: chartOfAccounts.id })
-    .from(chartOfAccounts)
-    .where(
-      and(
-        eq(chartOfAccounts.companyId, effectiveCompanyId),
-        inArray(chartOfAccounts.id, distinctAccountIds)
+  // Verify every account belongs to effectiveCompanyId (skip only when caller already resolved from company GL map)
+  if (!input.skipAccountCheck) {
+    const distinctAccountIds = Array.from(new Set(normalizedLines.map((l) => l.accountId)));
+    const companyAccounts = await tx
+      .select({ id: chartOfAccounts.id })
+      .from(chartOfAccounts)
+      .where(
+        and(
+          eq(chartOfAccounts.companyId, effectiveCompanyId),
+          inArray(chartOfAccounts.id, distinctAccountIds)
+        )
+      );
+    if (companyAccounts.length !== distinctAccountIds.length) {
+      throw new AppError(404, "One or more journal accounts were not found in the active company", "NOT_FOUND");
+    }
+  }
+
+  if (!input.skipBranchCheck) {
+    const allBranchIds = Array.from(
+      new Set(
+        [input.branchId, ...normalizedLines.map((l) => l.branchId)].filter((b): b is string => Boolean(b))
       )
     );
-  if (companyAccounts.length !== distinctAccountIds.length) {
-    throw new AppError(404, "One or more journal accounts were not found in the active company", "NOT_FOUND");
-  }
-
-  if (input.branchId) {
-    await assertBranchInCompany(tx, input.branchId, effectiveCompanyId);
-  }
-  const lineBranchIds = Array.from(
-    new Set(
-      normalizedLines
-        .map((l) => l.branchId)
-        .filter((b): b is string => Boolean(b) && b !== input.branchId)
-    )
-  );
-  for (const bId of lineBranchIds) {
-    await assertBranchInCompany(tx, bId, effectiveCompanyId);
+    if (allBranchIds.length > 0) {
+      await assertBranchesInCompany(tx, allBranchIds, effectiveCompanyId);
+    }
   }
 
   const distinctCostCenterIds = Array.from(
@@ -497,12 +575,14 @@ export async function postMappedJournal(
   input: Omit<PostJournalEntryInput, "lines"> & { lines: MappedLineSpec[] }
 ) {
   const effectiveCompanyId = input.companyId || DEFAULT_COMPANY_ID;
-  const glMap = await getGlAccountMap(tx, effectiveCompanyId);
+  const glMap = input.preloadedGlMap ?? (await getGlAccountMap(tx, effectiveCompanyId));
+  let hasExplicitAccountOverride = false;
   const activeLines: JournalLineSpec[] = [];
   for (const l of input.lines) {
     const debit = roundCurrency(l.debit ?? 0, 4);
     const credit = roundCurrency(l.credit ?? 0, 4);
     if (debit <= 0 && credit <= 0) continue;
+    if (l.accountId) hasExplicitAccountOverride = true;
     const accountId = l.accountId ?? glMap[l.mappingKey];
     if (!accountId) {
       throw new AppError(500, `Missing GL account mapping for '${l.mappingKey}'`, "MISSING_GL_MAPPING");
@@ -524,6 +604,8 @@ export async function postMappedJournal(
     ...input,
     companyId: effectiveCompanyId,
     allowRoundingPlug: true,
+    preloadedGlMap: glMap,
+    skipAccountCheck: !hasExplicitAccountOverride,
     lines: activeLines,
   });
 }
@@ -630,7 +712,7 @@ export async function createAccount(
   ipAddress?: string
 ) {
   const companyId = actorCompanyId(actor);
-  return db.transaction(async (tx) => {
+  const created = await db.transaction(async (tx) => {
     const dup = await tx
       .select({ id: chartOfAccounts.id })
       .from(chartOfAccounts)
@@ -675,6 +757,8 @@ export async function createAccount(
     });
     return row;
   });
+  invalidateAccountingDefaultsCache(companyId);
+  return created;
 }
 
 export async function updateAccount(
@@ -685,7 +769,7 @@ export async function updateAccount(
   ipAddress?: string
 ) {
   const companyId = actorCompanyId(actor);
-  return db.transaction(async (tx) => {
+  const updated = await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
       .from(chartOfAccounts)
@@ -716,6 +800,8 @@ export async function updateAccount(
     });
     return row;
   });
+  invalidateAccountingDefaultsCache(companyId);
+  return updated;
 }
 
 export async function listGlMappings(db: AppDatabase, actorOrCompanyId?: RequestActor | string) {
@@ -736,7 +822,7 @@ export async function updateGlMapping(
   ipAddress?: string
 ) {
   const companyId = actorCompanyId(actor);
-  return db.transaction(async (tx) => {
+  const result = await db.transaction(async (tx) => {
     const [acct] = await tx
       .select()
       .from(chartOfAccounts)
@@ -773,6 +859,8 @@ export async function updateGlMapping(
     });
     return { mappingKey, accountId };
   });
+  invalidateAccountingDefaultsCache(companyId);
+  return result;
 }
 
 export async function listJournalEntries(
