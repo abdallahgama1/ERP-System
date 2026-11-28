@@ -711,4 +711,213 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
     expect(verifyRes.statusCode).toBe(200);
     expect(verifyRes.json().valid).toBe(true);
   });
+
+  it("6. lost-response proof: commits invoice & payment + completed idempotency_keys in the SAME transaction so dropped HTTP responses replay identically with 1 document each", async () => {
+    const { buildApp } = await import("../../src/app.ts");
+    const { idempotencyKeys, receivedPayments, salesInvoices } = await import("../../drizzle/schema.ts");
+
+    const liveApp = await buildApp({ logger: false, enableRateLimit: false });
+    const dropOnceKeys = new Set<string>();
+    const txCompletionObserved = new Map<string, boolean>();
+
+    // Simulate a sudden network disconnect right as the server tries to send the HTTP response
+    // AFTER the handler's PostgreSQL transaction has already committed.
+    liveApp.addHook("onSend", async (req, reply, payload) => {
+      const key = String(req.headers["idempotency-key"] ?? "");
+      if (key && dropOnceKeys.has(key)) {
+        dropOnceKeys.delete(key);
+        txCompletionObserved.set(key, req.idempotencyCompletedInTx === true);
+        reply.raw.destroy(new Error("Simulated dropped socket after DB commit"));
+        return payload;
+      }
+      return payload;
+    });
+
+    const baseUrl = await liveApp.listen({ host: "127.0.0.1", port: 0 });
+    try {
+      // 6A. Lost response on POST /api/sales-invoices
+      const invKey = `lost-inv-${randomUUID()}`;
+      dropOnceKeys.add(invKey);
+      const invPayload = {
+        customerId,
+        branchId: hqBranchId,
+        dueDate: new Date(Date.now() + 7 * 86400_000).toISOString(),
+        lines: [{ productId, description: "Lost-Response Widget", quantity: 3, unitPrice: 100, taxRate: 14 }],
+      };
+
+      await expect(
+        fetch(`${baseUrl}/api/sales-invoices`, {
+          method: "POST",
+          headers: { ...adminHeaders, "content-type": "application/json", "idempotency-key": invKey },
+          body: JSON.stringify(invPayload),
+        })
+      ).rejects.toThrow();
+
+      // Prove the idempotency row was ALREADY marked 'completed' inside the SAME DB transaction
+      // BEFORE onSend dropped the socket — never left stuck in 'in_progress'
+      expect(txCompletionObserved.get(invKey)).toBe(true);
+      const [invIdempRow] = await db
+        .select()
+        .from(idempotencyKeys)
+        .where(eq(idempotencyKeys.key, invKey))
+        .limit(1);
+      expect(invIdempRow).toBeDefined();
+      expect(invIdempRow!.state).toBe("completed");
+      expect(invIdempRow!.statusCode).toBe(201);
+
+      const invRowsAfterDrop = await db.select().from(salesInvoices);
+      expect(invRowsAfterDrop).toHaveLength(1);
+      const committedInvoiceId = invRowsAfterDrop[0]!.id;
+      const committedInvoiceNumber = invRowsAfterDrop[0]!.invoiceNumber;
+
+      // Client retries with the exact same Idempotency-Key -> gets exact original 201 response
+      const invRetry = await fetch(`${baseUrl}/api/sales-invoices`, {
+        method: "POST",
+        headers: { ...adminHeaders, "content-type": "application/json", "idempotency-key": invKey },
+        body: JSON.stringify(invPayload),
+      });
+      expect(invRetry.status).toBe(201);
+      expect(invRetry.headers.get("idempotency-replayed")).toBe("true");
+      const invRetryJson = (await invRetry.json()) as { invoice: { id: string; invoiceNumber: string } };
+      expect(invRetryJson.invoice.id).toBe(committedInvoiceId);
+      expect(invRetryJson.invoice.invoiceNumber).toBe(committedInvoiceNumber);
+      expect((await db.select({ id: salesInvoices.id }).from(salesInvoices)).length).toBe(1);
+
+      // 6B. Lost response on POST /api/received-payments
+      const payKey = `lost-pay-${randomUUID()}`;
+      dropOnceKeys.add(payKey);
+      const payPayload = {
+        customerId,
+        branchId: hqBranchId,
+        amount: 342,
+        paymentMethod: "Cash",
+        allocations: [{ invoiceId: committedInvoiceId, amount: 342 }],
+      };
+
+      await expect(
+        fetch(`${baseUrl}/api/received-payments`, {
+          method: "POST",
+          headers: { ...adminHeaders, "content-type": "application/json", "idempotency-key": payKey },
+          body: JSON.stringify(payPayload),
+        })
+      ).rejects.toThrow();
+
+      expect(txCompletionObserved.get(payKey)).toBe(true);
+      const [payIdempRow] = await db
+        .select()
+        .from(idempotencyKeys)
+        .where(eq(idempotencyKeys.key, payKey))
+        .limit(1);
+      expect(payIdempRow).toBeDefined();
+      expect(payIdempRow!.state).toBe("completed");
+      expect(payIdempRow!.statusCode).toBe(201);
+
+      const payRowsAfterDrop = await db.select().from(receivedPayments);
+      expect(payRowsAfterDrop).toHaveLength(1);
+      const committedPaymentId = payRowsAfterDrop[0]!.id;
+      const committedPaymentNumber = payRowsAfterDrop[0]!.paymentNumber;
+
+      // Retry with same Idempotency-Key -> gets exact original 201 payment response, still 1 payment
+      const payRetry = await fetch(`${baseUrl}/api/received-payments`, {
+        method: "POST",
+        headers: { ...adminHeaders, "content-type": "application/json", "idempotency-key": payKey },
+        body: JSON.stringify(payPayload),
+      });
+      expect(payRetry.status).toBe(201);
+      expect(payRetry.headers.get("idempotency-replayed")).toBe("true");
+      const payRetryJson = (await payRetry.json()) as { payment: { id: string; paymentNumber: string } };
+      expect(payRetryJson.payment.id).toBe(committedPaymentId);
+      expect(payRetryJson.payment.paymentNumber).toBe(committedPaymentNumber);
+      expect((await db.select({ id: receivedPayments.id }).from(receivedPayments)).length).toBe(1);
+    } finally {
+      await liveApp.close();
+    }
+  });
+
+  it("7. POS offline sync nested savepoints and HTTP Idempotency-Key work together without conflict (same key, different HTTP keys, and mixed valid/invalid batch)", async () => {
+    const { salesInvoices } = await import("../../drizzle/schema.ts");
+
+    const termRes = await app.inject({
+      method: "POST",
+      url: "/api/pos/terminals",
+      headers: { ...adminHeaders, "idempotency-key": `term-${randomUUID()}` },
+      payload: { branchId: hqBranchId, code: "POS-SYNC-1", name: "Sync Register 1" },
+    });
+    expect(termRes.statusCode).toBe(201);
+    const terminalId = termRes.json().terminal.id as string;
+
+    const shiftRes = await app.inject({
+      method: "POST",
+      url: "/api/pos/shifts/open",
+      headers: { ...adminHeaders, "idempotency-key": `shift-${randomUUID()}` },
+      payload: { terminalId, openingFloat: 200 },
+    });
+    expect(shiftRes.statusCode).toBe(201);
+    const shiftId = shiftRes.json().shift.id as string;
+
+    const offlineTxId = `offline-${randomUUID()}`;
+    const syncPayload = {
+      terminalId,
+      sales: [
+        {
+          terminalId,
+          shiftId,
+          offlineClientTxId: offlineTxId,
+          offlineCreatedAt: new Date().toISOString(),
+          lines: [{ productId, quantity: 1, unitPrice: 100, taxRate: 0 }],
+          tenders: [{ method: "cash", amount: 100 }],
+        },
+        // Second item intentionally references a non-existent terminal so its inner savepoint rolls back
+        // without aborting item 1 or the enclosing idempotency transaction
+        {
+          terminalId: randomUUID(),
+          shiftId,
+          offlineClientTxId: `offline-bad-${randomUUID()}`,
+          offlineCreatedAt: new Date().toISOString(),
+          lines: [{ productId, quantity: 1, unitPrice: 50, taxRate: 0 }],
+          tenders: [{ method: "cash", amount: 50 }],
+        },
+      ],
+    };
+
+    const syncHttpKey1 = `pos-sync-${randomUUID()}`;
+    const firstSync = await app.inject({
+      method: "POST",
+      url: "/api/pos/sync",
+      headers: { ...adminHeaders, "idempotency-key": syncHttpKey1 },
+      payload: syncPayload,
+    });
+    expect(firstSync.statusCode).toBe(200);
+    const firstResults = firstSync.json().results as Array<{ clientTxId: string; status: string; receipt?: { invoiceId: string } }>;
+    expect(firstResults).toHaveLength(2);
+    expect(firstResults[0]!.status).toBe("synced");
+    expect(firstResults[1]!.status).toBe("failed");
+    const syncedInvoiceId = firstResults[0]!.receipt!.invoiceId;
+    expect((await db.select({ id: salesInvoices.id }).from(salesInvoices)).length).toBe(1);
+
+    // Sync again with SAME HTTP Idempotency-Key -> replayed at HTTP middleware layer, still 1 sale
+    const replaySameKey = await app.inject({
+      method: "POST",
+      url: "/api/pos/sync",
+      headers: { ...adminHeaders, "idempotency-key": syncHttpKey1 },
+      payload: syncPayload,
+    });
+    expect(replaySameKey.statusCode).toBe(200);
+    expect(replaySameKey.headers["idempotency-replayed"]).toBe("true");
+    expect(replaySameKey.json().results[0].receipt.invoiceId).toBe(syncedInvoiceId);
+    expect((await db.select({ id: salesInvoices.id }).from(salesInvoices)).length).toBe(1);
+
+    // Sync the same offline sale again with a DIFFERENT HTTP Idempotency-Key -> deduplicated by offlineClientTxId, still 1 sale
+    const syncDifferentKey = await app.inject({
+      method: "POST",
+      url: "/api/pos/sync",
+      headers: { ...adminHeaders, "idempotency-key": `pos-sync-${randomUUID()}` },
+      payload: { terminalId, sales: [syncPayload.sales[0]] },
+    });
+    expect(syncDifferentKey.statusCode).toBe(200);
+    expect(syncDifferentKey.headers["idempotency-replayed"]).toBeUndefined();
+    expect(syncDifferentKey.json().results[0].status).toBe("deduplicated");
+    expect(syncDifferentKey.json().results[0].receipt.invoiceId).toBe(syncedInvoiceId);
+    expect((await db.select({ id: salesInvoices.id }).from(salesInvoices)).length).toBe(1);
+  });
 });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "../../drizzle/schema.ts";
@@ -5,9 +6,11 @@ import { env } from "../config.ts";
 import { AppError } from "./helpers.ts";
 
 export type AppDatabase = ReturnType<typeof drizzle<typeof schema>>;
+export type AppTransaction = Parameters<Parameters<AppDatabase["transaction"]>[0]>[0];
 
 let sqlClient: ReturnType<typeof postgres> | null = null;
 let dbInstance: AppDatabase | null = null;
+const activeTxStorage = new AsyncLocalStorage<AppDatabase>();
 
 if (env.DATABASE_URL) {
   sqlClient = postgres(env.DATABASE_URL, {
@@ -23,7 +26,12 @@ export function isDatabaseConfigured(): boolean {
   return Boolean(dbInstance && sqlClient);
 }
 
-export function getDb(): AppDatabase {
+/**
+ * Always returns the root database pool (bypassing any active request-scoped transaction).
+ * Used by infrastructure helpers (such as idempotency key claim/release) that must commit
+ * independently of the route transaction.
+ */
+export function getBaseDb(): AppDatabase {
   if (!dbInstance) {
     throw new AppError(
       503,
@@ -32,6 +40,19 @@ export function getDb(): AppDatabase {
     );
   }
   return dbInstance;
+}
+
+/**
+ * Returns the active request-scoped transaction when executing inside `runWithActiveTx`,
+ * or the root database instance otherwise. Nested `db.transaction()` calls automatically
+ * become PostgreSQL SAVEPOINTs inside the enclosing transaction.
+ */
+export function getDb(): AppDatabase {
+  return activeTxStorage.getStore() ?? getBaseDb();
+}
+
+export function runWithActiveTx<T>(tx: AppTransaction | AppDatabase, fn: () => Promise<T>): Promise<T> {
+  return activeTxStorage.run(tx as unknown as AppDatabase, fn);
 }
 
 export async function checkDatabaseConnection(): Promise<{

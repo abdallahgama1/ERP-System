@@ -4,21 +4,22 @@ import { and, eq, sql } from "drizzle-orm";
 import { DEFAULT_COMPANY_ID, idempotencyKeys } from "../../drizzle/schema.ts";
 import { getIdempotencyConfig } from "../config.ts";
 import { AppError } from "../db/helpers.ts";
-import { getDb, isDatabaseConfigured } from "../db/index.ts";
+import { getBaseDb, isDatabaseConfigured, runWithActiveTx } from "../db/index.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
     idempotencyRecordId: string | null;
     idempotencyFinalized: boolean;
     idempotencyReplayed: boolean;
+    idempotencyCompletedInTx: boolean;
   }
 }
 
 const VALID_IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,128}$/;
 
 /**
- * Auth, session, notification read-state, and transient verification POST routes
- * are excluded from idempotency caching (never cache credentials/cookies or harmless read-markers).
+ * Auth, session, one-time reset link issuance, notification read-state, and transient verification POST routes
+ * are excluded from idempotency caching (never cache credentials/cookies/reset tokens or harmless read-markers).
  */
 const IDEMPOTENCY_EXCLUDED_PREFIXES = [
   "/api/auth/",
@@ -29,6 +30,22 @@ const IDEMPOTENCY_EXCLUDED_PREFIXES = [
 ];
 
 const IDEMPOTENCY_EXCLUDED_EXACT = new Set(["/api/audit-logs"]);
+
+const IDEMPOTENCY_EXCLUDED_PATTERNS: readonly RegExp[] = [
+  /^\/api\/users\/[^/]+\/reset-token$/,
+];
+
+/**
+ * Routes that perform external network/SMTP/ClamAV/multipart file I/O should not hold an open
+ * PostgreSQL transaction across the external call; they still enforce Idempotency-Key and finalize in onSend.
+ */
+const IDEMPOTENCY_EXTERNAL_IO_ROUTE_PATTERNS: readonly RegExp[] = [
+  /^\/api\/einvoicing\/submissions\/retry$/,
+  /^\/api\/einvoicing\/submissions\/[^/]+\/retry$/,
+  /^\/api\/einvoicing\/submissions\/process-now$/,
+  /^\/api\/documents\/[^/]+\/[^/]+\/email$/,
+  /^\/api\/attachments$/,
+];
 
 /**
  * POST routes that create records (including auto-generated codes/numbers) or post financial/stock effects.
@@ -89,6 +106,7 @@ const IDEMPOTENCY_REQUIRED_ROUTE_PATTERNS: readonly RegExp[] = [
   // Stock-Take Sessions
   /^\/api\/sessions$/,
   /^\/api\/sessions\/[^/]+\/complete$/,
+  /^\/api\/sessions\/[^/]+\/cancel$/,
   // Manufacturing
   /^\/api\/manufacturing\/boms$/,
   /^\/api\/manufacturing\/work-orders$/,
@@ -107,6 +125,7 @@ const IDEMPOTENCY_REQUIRED_ROUTE_PATTERNS: readonly RegExp[] = [
   /^\/api\/vendors$/,
   /^\/api\/purchase-orders$/,
   /^\/api\/purchase-orders\/[^/]+\/issue$/,
+  /^\/api\/purchase-orders\/[^/]+\/cancel$/,
   /^\/api\/purchase-receives$/,
   /^\/api\/vendor-bills$/,
   /^\/api\/vendor-bills\/[^/]+\/void$/,
@@ -120,12 +139,14 @@ const IDEMPOTENCY_REQUIRED_ROUTE_PATTERNS: readonly RegExp[] = [
   /^\/api\/sales-orders\/[^/]+\/fulfill$/,
   /^\/api\/sales-orders\/[^/]+\/cancel$/,
   /^\/api\/sales-invoices$/,
+  /^\/api\/sales-invoices\/[^/]+\/send$/,
   /^\/api\/sales-invoices\/[^/]+\/void$/,
   /^\/api\/received-payments$/,
   /^\/api\/received-payments\/[^/]+\/void$/,
   /^\/api\/sales-returns$/,
   /^\/api\/sales-returns\/[^/]+\/apply$/,
   /^\/api\/retainer-invoices$/,
+  /^\/api\/retainer-invoices\/[^/]+\/send$/,
   /^\/api\/retainer-invoices\/[^/]+\/cancel$/,
   /^\/api\/retainer-invoices\/[^/]+\/record-payment$/,
   /^\/api\/retainer-invoices\/[^/]+\/apply$/,
@@ -138,11 +159,16 @@ const IDEMPOTENCY_REQUIRED_ROUTE_PATTERNS: readonly RegExp[] = [
 ];
 
 const SENSITIVE_RESPONSE_KEY_RE =
-  /^(password|passwordhash|token|rawtoken|resettoken|tokenhash|secret|totpsecret|totpsecretencrypted|recoverycodes|recoverycodeshashes|mfachallengetoken|mfaencryptionkey|authcookiesecret|smtppass|etaclientsecret|etasignertoken|s3secretaccesskey|backupencryptionkey|pinhash|pospin)$/i;
+  /^(password|passwordhash|token|rawtoken|resettoken|resetpath|tokenhash|secret|totpsecret|totpsecretencrypted|recoverycodes|recoverycodeshashes|mfachallengetoken|mfaencryptionkey|authcookiesecret|smtppass|etaclientsecret|etasignertoken|s3secretaccesskey|backupencryptionkey|pinhash|pospin)$/i;
 
 export function isIdempotencyExcludedPath(reqPath: string): boolean {
   if (IDEMPOTENCY_EXCLUDED_EXACT.has(reqPath)) return true;
-  return IDEMPOTENCY_EXCLUDED_PREFIXES.some((prefix) => reqPath.startsWith(prefix));
+  if (IDEMPOTENCY_EXCLUDED_PREFIXES.some((prefix) => reqPath.startsWith(prefix))) return true;
+  return IDEMPOTENCY_EXCLUDED_PATTERNS.some((re) => re.test(reqPath));
+}
+
+export function isExternalIoIdempotencyPath(reqPath: string): boolean {
+  return IDEMPOTENCY_EXTERNAL_IO_ROUTE_PATTERNS.some((re) => re.test(reqPath));
 }
 
 export function isDryRunPreviewRequest(reqPath: string, body: unknown): boolean {
@@ -220,6 +246,8 @@ export function computeIdempotencyAdvisoryLockKey(scope: {
 
 export function scrubSecretsFromStoredResponse(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "bigint") return String(value);
   if (typeof value !== "object") return value;
   if (depth >= 16) return "[MAX_DEPTH]";
   if (Array.isArray(value)) {
@@ -234,6 +262,33 @@ export function scrubSecretsFromStoredResponse(value: unknown, depth = 0): unkno
     clean[k] = scrubSecretsFromStoredResponse(v, depth + 1);
   }
   return clean;
+}
+
+function parsePayloadForStorage(payload: unknown, statusCode: number): unknown {
+  if (payload === undefined || payload === null) return null;
+  if (typeof payload === "string") {
+    try {
+      return JSON.parse(payload);
+    } catch {
+      return { raw: payload };
+    }
+  }
+  if (Buffer.isBuffer(payload)) {
+    try {
+      return JSON.parse(payload.toString("utf8"));
+    } catch {
+      return { ok: statusCode < 400 };
+    }
+  }
+  try {
+    return JSON.parse(JSON.stringify(payload));
+  } catch {
+    return payload;
+  }
+}
+
+function isCacheableIdempotencyStatus(statusCode: number): boolean {
+  return statusCode < 500 && statusCode !== 401 && statusCode !== 403 && statusCode !== 408 && statusCode !== 429;
 }
 
 type ClaimOutcome =
@@ -251,7 +306,7 @@ async function tryClaimIdempotencyKey(params: {
   ttlHours: number;
   inProgressTimeoutMs: number;
 }): Promise<ClaimOutcome> {
-  const db = getDb();
+  const db = getBaseDb();
   const lockKey = computeIdempotencyAdvisoryLockKey(params);
   const now = new Date();
   const lockedUntil = new Date(now.getTime() + params.inProgressTimeoutMs);
@@ -344,7 +399,7 @@ async function tryClaimIdempotencyKey(params: {
 async function releaseInProgressRecord(recordId: string): Promise<void> {
   if (!isDatabaseConfigured()) return;
   try {
-    await getDb()
+    await getBaseDb()
       .delete(idempotencyKeys)
       .where(and(eq(idempotencyKeys.id, recordId), eq(idempotencyKeys.state, "in_progress")));
   } catch {
@@ -357,7 +412,115 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
     req.idempotencyRecordId = null;
     req.idempotencyFinalized = false;
     req.idempotencyReplayed = false;
+    req.idempotencyCompletedInTx = false;
     done();
+  });
+
+  /**
+   * Wrap transactional POST route handlers so the business effect AND the
+   * `idempotency_keys.state = 'completed'` update commit atomically inside the SAME
+   * PostgreSQL transaction before any bytes are flushed to the HTTP socket.
+   *
+   * This closes the lost-response crash/disconnect window: if the network drops or
+   * the connection resets right after commit, retrying with the same Idempotency-Key
+   * always replays the exact committed response with zero duplicate records.
+   */
+  app.addHook("onRoute", (routeOptions) => {
+    const methods = Array.isArray(routeOptions.method) ? routeOptions.method : [routeOptions.method];
+    if (!methods.some((m) => String(m).toUpperCase() === "POST")) return;
+
+    const routeUrl = routeOptions.url;
+    if (isIdempotencyExcludedPath(routeUrl) || isExternalIoIdempotencyPath(routeUrl)) return;
+
+    const origHandler = routeOptions.handler;
+    if (typeof origHandler !== "function") return;
+
+    routeOptions.handler = async function idempotentTxHandler(req, reply) {
+      const recordId = req.idempotencyRecordId;
+      if (!recordId || req.idempotencyReplayed || !isDatabaseConfigured()) {
+        return origHandler.call(this, req, reply);
+      }
+
+      let capturedReplySend = false;
+      let capturedPayload: unknown = undefined;
+      const origSend = reply.send.bind(reply);
+      const replyRecord = reply as unknown as { then?: unknown };
+      const hadOwnThen = Object.prototype.hasOwnProperty.call(reply, "then");
+      const prevOwnThen = replyRecord.then;
+
+      // Fastify v5 Reply.prototype.then is a thenable that waits for real socket flush.
+      // Temporarily shadow `then` while intercepting `reply.send` so `return reply.status(201).send(...)`
+      // inside async route handlers resolves immediately and lets us commit the enclosing transaction first.
+      Object.defineProperty(reply, "then", {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+
+      reply.send = ((payload?: unknown) => {
+        capturedReplySend = true;
+        capturedPayload = payload;
+        return reply;
+      }) as typeof reply.send;
+
+      let txResult: { usedReplySend: boolean; payload: unknown };
+      try {
+        txResult = await getBaseDb().transaction(async (outerTx) => {
+          return runWithActiveTx(outerTx, async () => {
+            const returned = await origHandler.call(this, req, reply);
+            const usedReplySend = capturedReplySend || returned === reply;
+            const payload = capturedReplySend ? capturedPayload : returned;
+            const statusCode = reply.statusCode;
+
+            if (isCacheableIdempotencyStatus(statusCode)) {
+              const parsedBody = parsePayloadForStorage(payload, statusCode);
+              const scrubbedBody = scrubSecretsFromStoredResponse(parsedBody);
+              const cfg = getIdempotencyConfig();
+              const now = new Date();
+              const expiresAt = new Date(now.getTime() + cfg.ttlHours * 3600 * 1000);
+
+              await outerTx
+                .update(idempotencyKeys)
+                .set({
+                  state: "completed",
+                  statusCode,
+                  responseBody: scrubbedBody,
+                  lockedUntil: null,
+                  expiresAt,
+                  updatedAt: now,
+                })
+                .where(eq(idempotencyKeys.id, recordId));
+
+              req.idempotencyFinalized = true;
+              req.idempotencyCompletedInTx = true;
+            }
+
+            return { usedReplySend, payload };
+          });
+        });
+      } finally {
+        reply.send = origSend;
+        if (hadOwnThen) {
+          Object.defineProperty(reply, "then", {
+            value: prevOwnThen,
+            configurable: true,
+            writable: true,
+          });
+        } else {
+          delete replyRecord.then;
+        }
+      }
+
+      if (!req.idempotencyFinalized) {
+        req.idempotencyFinalized = true;
+        await releaseInProgressRecord(recordId);
+      }
+
+      if (txResult.usedReplySend) {
+        return origSend(txResult.payload);
+      }
+      return txResult.payload;
+    };
   });
 
   app.addHook("preHandler", async (req: FastifyRequest, reply: FastifyReply) => {
@@ -464,35 +627,19 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
 
     const statusCode = reply.statusCode;
     // Never cache 5xx, auth/permission rejections (401/403), or transient timeout/rate-limit (408/429)
-    if (statusCode >= 500 || statusCode === 401 || statusCode === 403 || statusCode === 408 || statusCode === 429) {
+    if (!isCacheableIdempotencyStatus(statusCode)) {
       await releaseInProgressRecord(recordId);
       return payload;
     }
 
-    let parsedBody: unknown = null;
-    if (typeof payload === "string") {
-      try {
-        parsedBody = JSON.parse(payload);
-      } catch {
-        parsedBody = { raw: payload };
-      }
-    } else if (Buffer.isBuffer(payload)) {
-      try {
-        parsedBody = JSON.parse(payload.toString("utf8"));
-      } catch {
-        parsedBody = { ok: statusCode < 400 };
-      }
-    } else if (payload !== undefined) {
-      parsedBody = payload;
-    }
-
+    const parsedBody = parsePayloadForStorage(payload, statusCode);
     const scrubbedBody = scrubSecretsFromStoredResponse(parsedBody);
     const cfg = getIdempotencyConfig();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + cfg.ttlHours * 3600 * 1000);
 
     try {
-      await getDb()
+      await getBaseDb()
         .update(idempotencyKeys)
         .set({
           state: "completed",
@@ -520,7 +667,7 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
         : typeof (err as { statusCode?: unknown }).statusCode === "number"
           ? (err as { statusCode: number }).statusCode
           : 500;
-    if (statusCode >= 500 || statusCode === 401 || statusCode === 403 || statusCode === 408 || statusCode === 429) {
+    if (!isCacheableIdempotencyStatus(statusCode)) {
       req.idempotencyFinalized = true;
       await releaseInProgressRecord(recordId);
     }
