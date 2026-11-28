@@ -134,6 +134,11 @@ export function CommandPalette({ open: controlledOpen, onOpenChange, showTrigger
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpenState(!isOpen);
+        return;
+      }
+      if (isOpen && e.key === "Escape") {
+        e.preventDefault();
+        setOpenState(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);

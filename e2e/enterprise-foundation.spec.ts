@@ -650,7 +650,13 @@ test.describe("Tier 1: Wave 1 Feature Coverage — Happy Paths (50 Cases)", () =
     expect(normJson.query).toBe("Laser");
     expect(normJson.results.length).toBeLessThanOrEqual(5);
 
-    // T1-EF7-05: Close Command Palette with Escape
+    // T1-EF7-05: Close Command Palette with Escape immediately after opening AND after focus settles
+    await page.keyboard.press("Control+k");
+    await expect(page.getByRole("dialog").last()).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+
+    // Reopen, wait for focus inside input, and close with Escape again
     await page.keyboard.press("Control+k");
     const reopenDialog = page.getByRole("dialog").last();
     await expect(reopenDialog).toBeVisible();

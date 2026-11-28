@@ -223,4 +223,60 @@ describe("RequirePermission, ProtectedRoute & CommandPalette", () => {
       expect(screen.getByText("Products Destination")).toBeInTheDocument();
     });
   });
+
+  it("CommandPalette closes on Escape immediately after Ctrl+K (before focus settles) and after input focus, while locked Dialog ignores Escape", async () => {
+    const { Dialog, DialogContent, DialogTitle } = await import("@/components/ui/dialog");
+    const user = buildStandardUser();
+    apiRequestMock.mockImplementation((url: string) => {
+      if (url === "/api/auth/me") return Promise.resolve({ user });
+      return Promise.resolve({ query: "", results: [] });
+    });
+
+    renderWithShell(<CommandPalette />);
+    await waitFor(() => {
+      expect(apiRequestMock).toHaveBeenCalledWith("/api/auth/me");
+    });
+
+    // 1. Immediate Escape right after Ctrl+K without waiting for focus
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 2. Reopen, focus input explicitly, then Escape
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const input = await screen.findByPlaceholderText(/Search products, customers, invoices, or pages/i);
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 3. Locked DialogContent blocks Escape; unlocked DialogContent closes on Escape
+    const onLockedChange = vi.fn();
+    const { rerender } = render(
+      <Dialog open onOpenChange={onLockedChange}>
+        <DialogContent locked>
+          <DialogTitle>Locked Modal</DialogTitle>
+        </DialogContent>
+      </Dialog>
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onLockedChange).not.toHaveBeenCalledWith(false);
+
+    rerender(
+      <Dialog open onOpenChange={onLockedChange}>
+        <DialogContent locked={false}>
+          <DialogTitle>Unlocked Modal</DialogTitle>
+        </DialogContent>
+      </Dialog>
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(onLockedChange).toHaveBeenCalledWith(false);
+    });
+  });
 });
