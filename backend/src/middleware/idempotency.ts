@@ -5,6 +5,7 @@ import { DEFAULT_COMPANY_ID, idempotencyKeys } from "../../drizzle/schema.ts";
 import { getIdempotencyConfig } from "../config.ts";
 import { AppError } from "../db/helpers.ts";
 import { getBaseDb, isDatabaseConfigured, runWithActiveTx } from "../db/index.ts";
+import { addIdempotencyTiming } from "../observability/timing.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -307,14 +308,55 @@ async function tryClaimIdempotencyKey(params: {
   inProgressTimeoutMs: number;
 }): Promise<ClaimOutcome> {
   const db = getBaseDb();
-  const lockKey = computeIdempotencyAdvisoryLockKey(params);
   const now = new Date();
   const lockedUntil = new Date(now.getTime() + params.inProgressTimeoutMs);
   const expiresAt = new Date(now.getTime() + params.ttlHours * 3600 * 1000);
 
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(${sql.raw(lockKey)}::bigint)`);
+  // Fast path: merge advisory lock + lookup + in_progress insert into ONE single
+  // autocommit INSERT ... ON CONFLICT DO NOTHING RETURNING id statement (1 round-trip).
+  // Only falls back to row-locked inspection on an actual conflict (replay / duplicate / stale).
+  const tIns0 = performance.now();
+  const [createdFast] = await db
+    .insert(idempotencyKeys)
+    .values({
+      companyId: params.companyId,
+      userId: params.userId,
+      key: params.key,
+      method: params.method,
+      path: params.path,
+      requestHash: params.requestHash,
+      state: "in_progress",
+      statusCode: null,
+      responseBody: null,
+      lockedUntil,
+      expiresAt,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({
+      target: [
+        idempotencyKeys.companyId,
+        idempotencyKeys.userId,
+        idempotencyKeys.method,
+        idempotencyKeys.path,
+        idempotencyKeys.key,
+      ],
+    })
+    .returning({ id: idempotencyKeys.id });
+  addIdempotencyTiming({ insertInProgressMs: performance.now() - tIns0 });
 
+  if (createdFast) {
+    return { kind: "acquired", recordId: createdFast.id, recovered: false };
+  }
+
+  // Conflict path: row already exists (concurrent identical request, replay, 422 mismatch,
+  // expired entry, or stale in_progress). Serialize conflict resolution on the exact key.
+  const lockKey = computeIdempotencyAdvisoryLockKey(params);
+  return db.transaction(async (tx) => {
+    const tLock0 = performance.now();
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${sql.raw(lockKey)}::bigint)`);
+    addIdempotencyTiming({ lockWaitMs: performance.now() - tLock0 });
+
+    const tLookup0 = performance.now();
     const [existing] = await tx
       .select()
       .from(idempotencyKeys)
@@ -328,52 +370,71 @@ async function tryClaimIdempotencyKey(params: {
         )
       )
       .limit(1);
+    addIdempotencyTiming({ lookupMs: performance.now() - tLookup0 });
 
     if (existing) {
       const isExpired = Boolean(existing.expiresAt && existing.expiresAt.getTime() <= now.getTime());
       if (isExpired) {
-        await tx.delete(idempotencyKeys).where(eq(idempotencyKeys.id, existing.id));
-      } else {
-        if (existing.requestHash && existing.requestHash !== params.requestHash) {
-          throw new AppError(
-            422,
-            "This Idempotency-Key was already used with a different request payload.",
-            "IDEMPOTENCY_KEY_REUSE_MISMATCH",
-            {
-              key: params.key,
-              messageEn: "This Idempotency-Key was already used with a different request payload.",
-              messageAr: "تم استخدام مفتاح عدم التكرار (Idempotency-Key) مسبقاً مع بيانات مختلفة.",
-            }
-          );
-        }
-
-        if (existing.state === "completed") {
-          return {
-            kind: "replay" as const,
-            statusCode: existing.statusCode ?? 200,
-            responseBody: existing.responseBody ?? { ok: true },
-          };
-        }
-
-        // state === 'in_progress'
-        const isStale = Boolean(existing.lockedUntil && existing.lockedUntil.getTime() <= now.getTime());
-        if (isStale) {
-          await tx
-            .update(idempotencyKeys)
-            .set({
-              requestHash: params.requestHash,
-              lockedUntil,
-              expiresAt,
-              updatedAt: now,
-            })
-            .where(eq(idempotencyKeys.id, existing.id));
-          return { kind: "acquired" as const, recordId: existing.id, recovered: true };
-        }
-
-        return { kind: "wait" as const };
+        const tRenew0 = performance.now();
+        await tx
+          .update(idempotencyKeys)
+          .set({
+            requestHash: params.requestHash,
+            state: "in_progress",
+            statusCode: null,
+            responseBody: null,
+            lockedUntil,
+            expiresAt,
+            updatedAt: now,
+          })
+          .where(eq(idempotencyKeys.id, existing.id));
+        addIdempotencyTiming({ insertInProgressMs: performance.now() - tRenew0 });
+        return { kind: "acquired" as const, recordId: existing.id, recovered: false };
       }
+
+      if (existing.requestHash && existing.requestHash !== params.requestHash) {
+        throw new AppError(
+          422,
+          "This Idempotency-Key was already used with a different request payload.",
+          "IDEMPOTENCY_KEY_REUSE_MISMATCH",
+          {
+            key: params.key,
+            messageEn: "This Idempotency-Key was already used with a different request payload.",
+            messageAr: "تم استخدام مفتاح عدم التكرار (Idempotency-Key) مسبقاً مع بيانات مختلفة.",
+          }
+        );
+      }
+
+      if (existing.state === "completed") {
+        return {
+          kind: "replay" as const,
+          statusCode: existing.statusCode ?? 200,
+          responseBody: existing.responseBody ?? { ok: true },
+        };
+      }
+
+      // state === 'in_progress'
+      const isStale = Boolean(existing.lockedUntil && existing.lockedUntil.getTime() <= now.getTime());
+      if (isStale) {
+        const tRec0 = performance.now();
+        await tx
+          .update(idempotencyKeys)
+          .set({
+            requestHash: params.requestHash,
+            lockedUntil,
+            expiresAt,
+            updatedAt: now,
+          })
+          .where(eq(idempotencyKeys.id, existing.id));
+        addIdempotencyTiming({ insertInProgressMs: performance.now() - tRec0 });
+        return { kind: "acquired" as const, recordId: existing.id, recovered: true };
+      }
+
+      return { kind: "wait" as const };
     }
 
+    // Prior in_progress row was released between fast-path conflict and lock acquisition; claim now.
+    const tFallbackIns0 = performance.now();
     const [created] = await tx
       .insert(idempotencyKeys)
       .values({
@@ -391,6 +452,7 @@ async function tryClaimIdempotencyKey(params: {
         updatedAt: now,
       })
       .returning({ id: idempotencyKeys.id });
+    addIdempotencyTiming({ insertInProgressMs: performance.now() - tFallbackIns0 });
 
     return { kind: "acquired" as const, recordId: created.id, recovered: false };
   });
@@ -479,6 +541,7 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
               const now = new Date();
               const expiresAt = new Date(now.getTime() + cfg.ttlHours * 3600 * 1000);
 
+              const tComplete0 = performance.now();
               await outerTx
                 .update(idempotencyKeys)
                 .set({
@@ -490,6 +553,8 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
                   updatedAt: now,
                 })
                 .where(eq(idempotencyKeys.id, recordId));
+              const completeDur = performance.now() - tComplete0;
+              addIdempotencyTiming({ completionUpdateMs: completeDur, totalMs: completeDur });
 
               req.idempotencyFinalized = true;
               req.idempotencyCompletedInTx = true;
@@ -572,6 +637,7 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
       contentLength: typeof req.headers["content-length"] === "string" ? req.headers["content-length"] : undefined,
     });
 
+    const tClaimStart = performance.now();
     const deadline = Date.now() + cfg.waitTimeoutMs;
     let pollDelayMs = 40;
 
@@ -588,12 +654,20 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
       });
 
       if (outcome.kind === "acquired") {
+        addIdempotencyTiming({
+          totalMs: performance.now() - tClaimStart,
+          outcome: outcome.recovered ? "recovered" : "acquired",
+        });
         req.idempotencyRecordId = outcome.recordId;
         reply.header("idempotency-key", trimmedKey);
         return;
       }
 
       if (outcome.kind === "replay") {
+        addIdempotencyTiming({
+          totalMs: performance.now() - tClaimStart,
+          outcome: "replay",
+        });
         req.idempotencyReplayed = true;
         reply.header("idempotency-key", trimmedKey);
         reply.header("idempotency-replayed", "true");
@@ -601,6 +675,10 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
       }
 
       if (Date.now() >= deadline) {
+        addIdempotencyTiming({
+          totalMs: performance.now() - tClaimStart,
+          outcome: "wait_timeout",
+        });
         throw new AppError(
           409,
           "A request with this Idempotency-Key is still in progress. Please retry shortly.",
@@ -639,6 +717,7 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
     const expiresAt = new Date(now.getTime() + cfg.ttlHours * 3600 * 1000);
 
     try {
+      const tComplete0 = performance.now();
       await getBaseDb()
         .update(idempotencyKeys)
         .set({
@@ -650,6 +729,8 @@ export function registerIdempotencyHooks(app: FastifyInstance): void {
           updatedAt: now,
         })
         .where(eq(idempotencyKeys.id, recordId));
+      const completeDur = performance.now() - tComplete0;
+      addIdempotencyTiming({ completionUpdateMs: completeDur, totalMs: completeDur });
     } catch {
       // If storing the completed response fails, delete in_progress so it doesn't stay stuck
       await releaseInProgressRecord(recordId);
