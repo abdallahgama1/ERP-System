@@ -2,7 +2,7 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { apiRequest, attachPageErrorTracker, signupFirstAdmin } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/db";
 
-const DELAY_MS = 3_800;
+const DELAY_MS = 4_200;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type FaultAction =

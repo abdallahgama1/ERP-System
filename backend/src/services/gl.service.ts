@@ -698,11 +698,20 @@ function resolveCompanyId(actorOrCompanyId?: RequestActor | string): string {
 export async function listAccounts(db: AppDatabase, actorOrCompanyId?: RequestActor | string) {
   const companyId = resolveCompanyId(actorOrCompanyId);
   await ensureAccountingDefaults(db, companyId);
-  return db
+  let rows = await db
     .select()
     .from(chartOfAccounts)
     .where(eq(chartOfAccounts.companyId, companyId))
     .orderBy(asc(chartOfAccounts.code));
+  if (rows.length === 0) {
+    await ensureAccountingDefaults(db, companyId, { force: true });
+    rows = await db
+      .select()
+      .from(chartOfAccounts)
+      .where(eq(chartOfAccounts.companyId, companyId))
+      .orderBy(asc(chartOfAccounts.code));
+  }
+  return rows;
 }
 
 export async function createAccount(
@@ -807,11 +816,20 @@ export async function updateAccount(
 export async function listGlMappings(db: AppDatabase, actorOrCompanyId?: RequestActor | string) {
   const companyId = resolveCompanyId(actorOrCompanyId);
   await ensureAccountingDefaults(db, companyId);
-  return db
+  let rows = await db
     .select()
     .from(glAccountMappings)
     .where(eq(glAccountMappings.companyId, companyId))
     .orderBy(asc(glAccountMappings.mappingKey));
+  if (rows.length === 0) {
+    await ensureAccountingDefaults(db, companyId, { force: true });
+    rows = await db
+      .select()
+      .from(glAccountMappings)
+      .where(eq(glAccountMappings.companyId, companyId))
+      .orderBy(asc(glAccountMappings.mappingKey));
+  }
+  return rows;
 }
 
 export async function updateGlMapping(
@@ -988,11 +1006,19 @@ export async function listFiscalYearsWithPeriods(
 ) {
   const companyId = resolveCompanyId(actorOrCompanyId);
   await ensureAccountingDefaults(db, companyId);
-  const years = await db
+  let years = await db
     .select()
     .from(fiscalYears)
     .where(eq(fiscalYears.companyId, companyId))
     .orderBy(desc(fiscalYears.startDate));
+  if (years.length === 0) {
+    await ensureAccountingDefaults(db, companyId, { force: true });
+    years = await db
+      .select()
+      .from(fiscalYears)
+      .where(eq(fiscalYears.companyId, companyId))
+      .orderBy(desc(fiscalYears.startDate));
+  }
   const periods = await db
     .select()
     .from(fiscalPeriods)

@@ -487,6 +487,7 @@ export async function ensureSeededDefaults(tx: DbOrTx): Promise<string> {
       }
     }
     defaultsBackfilledOnce = false;
+    resetAccountingDefaultsCache();
   }
 
   // Seed any missing legacy role permissions idempotently
