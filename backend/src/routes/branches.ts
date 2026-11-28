@@ -102,19 +102,21 @@ export async function branchRoutes(app: FastifyInstance): Promise<void> {
       if (companyId === DEFAULT_COMPANY_ID) {
         await ensureSeededDefaults(tx);
       }
-      const code = (parsed.data.code || (await nextDocNumber(tx, "BR", "BR-", null, companyId))).trim();
 
-      const existing = await tx
-        .select({ id: branches.id })
-        .from(branches)
-        .where(and(eq(branches.companyId, companyId), sql`lower(btrim(${branches.code})) = lower(btrim(${code}))`))
-        .limit(1);
-      if (existing.length > 0) {
-        throw new AppError(409, `Branch code '${code}' already exists`, "DUPLICATE_BRANCH_CODE", {
-          field: "code",
-          messageEn: `A branch with code '${code}' already exists in your company.`,
-          messageAr: `يوجد فرع بنفس الكود '${code}' بالفعل في شركتك.`,
-        });
+      if (parsed.data.code) {
+        const requestedCode = parsed.data.code.trim();
+        const existing = await tx
+          .select({ id: branches.id })
+          .from(branches)
+          .where(and(eq(branches.companyId, companyId), sql`lower(btrim(${branches.code})) = lower(btrim(${requestedCode}))`))
+          .limit(1);
+        if (existing.length > 0) {
+          throw new AppError(409, `Branch code '${requestedCode}' already exists`, "DUPLICATE_BRANCH_CODE", {
+            field: "code",
+            messageEn: `A branch with code '${requestedCode}' already exists in your company.`,
+            messageAr: `يوجد فرع بنفس الكود '${requestedCode}' بالفعل في شركتك.`,
+          });
+        }
       }
 
       const existingName = await tx
@@ -141,6 +143,9 @@ export async function branchRoutes(app: FastifyInstance): Promise<void> {
           .set({ isDefault: false, updatedAt: new Date() })
           .where(and(eq(branches.companyId, companyId), eq(branches.isDefault, true)));
       }
+
+      // Acquire document_sequences row lock as late as possible (right before INSERT)
+      const code = (parsed.data.code || (await nextDocNumber(tx, "BR", "BR-", null, companyId))).trim();
 
       const [row] = await tx
         .insert(branches)

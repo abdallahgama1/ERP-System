@@ -27,7 +27,6 @@ import {
 import type { DbOrTx } from "../auth/permissions.ts";
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
-import { assertCostCenterInCompany } from "./cost-centers.service.ts";
 import { assertNoDuplicateExpenseClaim } from "./duplicate-guard.ts";
 import { ensureAccountingDefaults, getGlAccountMap, postJournalEntry, type JournalLineSpec } from "./gl.service.ts";
 import { actorCompanyId, assertBranchInCompany, type RequestActor } from "./stock-locks.ts";
@@ -249,7 +248,38 @@ export async function createExpenseClaim(
       }
     }
 
-    // Validate expense accounts, tax codes, and cost centers
+    // Batch-validate expense accounts, cost centers, and tax codes in set-based queries
+    const uniqueAcctIds = Array.from(new Set(data.lines.map((l) => l.expenseAccountId)));
+    const uniqueCcIds = Array.from(
+      new Set(data.lines.map((l) => l.costCenterId).filter((id): id is string => Boolean(id)))
+    );
+    const uniqueTaxCodeIds = Array.from(
+      new Set(data.lines.map((l) => l.taxCodeId).filter((id): id is string => Boolean(id)))
+    );
+
+    const [acctRows, ccRows, taxCodeRows] = await Promise.all([
+      tx
+        .select({ id: chartOfAccounts.id, accountType: chartOfAccounts.accountType })
+        .from(chartOfAccounts)
+        .where(and(eq(chartOfAccounts.companyId, companyId), inArray(chartOfAccounts.id, uniqueAcctIds))),
+      uniqueCcIds.length > 0
+        ? tx
+            .select({ id: costCenters.id })
+            .from(costCenters)
+            .where(and(eq(costCenters.companyId, companyId), inArray(costCenters.id, uniqueCcIds)))
+        : Promise.resolve([]),
+      uniqueTaxCodeIds.length > 0
+        ? tx
+            .select({ id: taxCodes.id, rate: taxCodes.rate })
+            .from(taxCodes)
+            .where(and(eq(taxCodes.companyId, companyId), inArray(taxCodes.id, uniqueTaxCodeIds)))
+        : Promise.resolve([]),
+    ]);
+
+    const acctById = new Map(acctRows.map((a) => [a.id, a]));
+    const validCcIds = new Set(ccRows.map((c) => c.id));
+    const taxCodeRateById = new Map(taxCodeRows.map((tc) => [tc.id, num(tc.rate)]));
+
     let subtotal = 0;
     let taxTotal = 0;
     const preparedLines: Array<{
@@ -264,11 +294,7 @@ export async function createExpenseClaim(
     }> = [];
 
     for (const line of data.lines) {
-      const [acct] = await tx
-        .select({ id: chartOfAccounts.id, accountType: chartOfAccounts.accountType })
-        .from(chartOfAccounts)
-        .where(and(eq(chartOfAccounts.id, line.expenseAccountId), eq(chartOfAccounts.companyId, companyId)))
-        .limit(1);
+      const acct = acctById.get(line.expenseAccountId);
       if (!acct) {
         throw new AppError(404, "Expense GL account not found", "ACCOUNT_NOT_FOUND");
       }
@@ -276,21 +302,17 @@ export async function createExpenseClaim(
         throw new AppError(400, "Expense line account must be an Expense or Asset account", "INVALID_EXPENSE_ACCOUNT");
       }
 
-      if (line.costCenterId) {
-        await assertCostCenterInCompany(tx, line.costCenterId, companyId);
+      if (line.costCenterId && !validCcIds.has(line.costCenterId)) {
+        throw new AppError(404, "Cost center not found in active company", "COST_CENTER_NOT_FOUND");
       }
 
       let effectiveTaxRate = line.taxRate ?? 0;
       if (line.taxCodeId) {
-        const [tc] = await tx
-          .select({ rate: taxCodes.rate })
-          .from(taxCodes)
-          .where(and(eq(taxCodes.id, line.taxCodeId), eq(taxCodes.companyId, companyId)))
-          .limit(1);
-        if (!tc) {
+        const rate = taxCodeRateById.get(line.taxCodeId);
+        if (rate === undefined) {
           throw new AppError(404, "Tax code not found", "TAX_CODE_NOT_FOUND");
         }
-        effectiveTaxRate = num(tc.rate);
+        effectiveTaxRate = rate;
       }
 
       const netAmount = roundCurrency(line.netAmount, 4);

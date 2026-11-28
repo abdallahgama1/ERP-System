@@ -27,7 +27,7 @@ import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/he
 import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
 import { assertNoDuplicatePaymentMade } from "./duplicate-guard.ts";
-import { postMappedJournal, reverseJournalEntriesForSource, type MappedLineSpec } from "./gl.service.ts";
+import { getGlAccountMap, postMappedJournal, reverseJournalEntriesForSource, type MappedLineSpec } from "./gl.service.ts";
 import {
   buildBranchScopeCondition,
   groupByKey,
@@ -39,7 +39,7 @@ import {
   actorCompanyId,
   applyBranchStockMovement,
   assertBranchInCompany,
-  lockBranchProduct,
+  lockBranchProductsBatch,
   type RequestActor,
 } from "./stock-locks.ts";
 
@@ -236,8 +236,86 @@ export async function createVendorBill(
       }
     }
 
-    const billNumber = await nextDocNumber(tx, "BILL", "BILL-", null, companyId);
     const { subtotal, taxTotal, computed } = summarizeCostLines(data.lines);
+
+    // Pre-compute PPV & batch-lock affected branch_products BEFORE acquiring document_sequences lock
+    let grniClearAmount = 0;
+    let invAdjustAmount = 0;
+    let ppvExpenseAmount = 0;
+    const avgCostUpdates: Array<{ id: string; avgCost: number }> = [];
+
+    if (data.receiveId) {
+      const receiveLines = await tx
+        .select()
+        .from(purchaseReceiveLines)
+        .where(eq(purchaseReceiveLines.receiveId, data.receiveId));
+      const rcvByProduct = new Map<string, { qty: number; value: number }>();
+      for (const rl of receiveLines) {
+        const cur = rcvByProduct.get(rl.productId) ?? { qty: 0, value: 0 };
+        const q = num(rl.quantity);
+        cur.qty += q;
+        cur.value += q * num(rl.unitCost);
+        rcvByProduct.set(rl.productId, cur);
+      }
+
+      const ppvProductsToLock: Array<{ productId: string; fallbackCost: number }> = [];
+      for (const l of computed) {
+        const billedLineVal = roundCurrency(l.quantity * l.unitCost, 4);
+        const rcv = l.productId ? rcvByProduct.get(l.productId) : undefined;
+        if (!l.productId || !rcv || rcv.qty <= 0) continue;
+        const expectedReceivedVal = roundCurrency(l.quantity * (rcv.value / rcv.qty), 4);
+        const variance = roundCurrency(billedLineVal - expectedReceivedVal, 4);
+        if (Math.abs(variance) > 0.005) {
+          ppvProductsToLock.push({ productId: l.productId, fallbackCost: l.unitCost });
+        }
+      }
+      const lockedBpMap =
+        ppvProductsToLock.length > 0
+          ? await lockBranchProductsBatch(tx, data.branchId, ppvProductsToLock, companyId)
+          : new Map();
+      const runningAvgByProd = new Map<string, number>();
+
+      for (const l of computed) {
+        const billedLineVal = roundCurrency(l.quantity * l.unitCost, 4);
+        const rcv = l.productId ? rcvByProduct.get(l.productId) : undefined;
+        if (!l.productId || !rcv || rcv.qty <= 0) {
+          grniClearAmount = roundCurrency(grniClearAmount + billedLineVal, 4);
+          continue;
+        }
+        const receivedUnitCost = rcv.value / rcv.qty;
+        const expectedReceivedVal = roundCurrency(l.quantity * receivedUnitCost, 4);
+        const variance = roundCurrency(billedLineVal - expectedReceivedVal, 4);
+        grniClearAmount = roundCurrency(grniClearAmount + expectedReceivedVal, 4);
+
+        if (Math.abs(variance) > 0.005) {
+          const bp = lockedBpMap.get(l.productId)!;
+          const currentAvg = runningAvgByProd.get(l.productId) ?? bp.avgCost;
+          const onHandRatio = Math.min(1, Math.max(0, bp.qtyOnHand / rcv.qty));
+          const invAdj = roundCurrency(variance * onHandRatio, 4);
+          const ppv = roundCurrency(variance - invAdj, 4);
+
+          if (Math.abs(invAdj) > 0.0001 && bp.qtyOnHand > 0) {
+            const newAvgCost = Math.max(
+              0,
+              roundCurrency((bp.qtyOnHand * currentAvg + invAdj) / bp.qtyOnHand, 4)
+            );
+            runningAvgByProd.set(l.productId, newAvgCost);
+            const existingUpd = avgCostUpdates.find((u) => u.id === bp.id);
+            if (existingUpd) existingUpd.avgCost = newAvgCost;
+            else avgCostUpdates.push({ id: bp.id, avgCost: newAvgCost });
+          }
+          invAdjustAmount = roundCurrency(invAdjustAmount + invAdj, 4);
+          ppvExpenseAmount = roundCurrency(ppvExpenseAmount + ppv, 4);
+        }
+      }
+    } else {
+      grniClearAmount = subtotal;
+    }
+
+    const glMap = await getGlAccountMap(tx, companyId);
+
+    // Acquire document_sequences lock as late as possible (right before INSERT)
+    const billNumber = await nextDocNumber(tx, "BILL", "BILL-", null, companyId);
 
     const [bill] = await tx
       .insert(vendorBills)
@@ -275,58 +353,23 @@ export async function createVendorBill(
       }))
     );
 
-    let grniClearAmount = 0;
-    let invAdjustAmount = 0;
-    let ppvExpenseAmount = 0;
-
-    if (data.receiveId) {
-      const receiveLines = await tx
-        .select()
-        .from(purchaseReceiveLines)
-        .where(eq(purchaseReceiveLines.receiveId, data.receiveId));
-      const rcvByProduct = new Map<string, { qty: number; value: number }>();
-      for (const rl of receiveLines) {
-        const cur = rcvByProduct.get(rl.productId) ?? { qty: 0, value: 0 };
-        const q = num(rl.quantity);
-        cur.qty += q;
-        cur.value += q * num(rl.unitCost);
-        rcvByProduct.set(rl.productId, cur);
-      }
-
-      for (const l of computed) {
-        const billedLineVal = roundCurrency(l.quantity * l.unitCost, 4);
-        const rcv = l.productId ? rcvByProduct.get(l.productId) : undefined;
-        if (!l.productId || !rcv || rcv.qty <= 0) {
-          grniClearAmount = roundCurrency(grniClearAmount + billedLineVal, 4);
-          continue;
-        }
-        const receivedUnitCost = rcv.value / rcv.qty;
-        const expectedReceivedVal = roundCurrency(l.quantity * receivedUnitCost, 4);
-        const variance = roundCurrency(billedLineVal - expectedReceivedVal, 4);
-        grniClearAmount = roundCurrency(grniClearAmount + expectedReceivedVal, 4);
-
-        if (Math.abs(variance) > 0.005) {
-          const bp = await lockBranchProduct(tx, bill.branchId, l.productId, l.unitCost, companyId);
-          const onHandRatio = Math.min(1, Math.max(0, bp.qtyOnHand / rcv.qty));
-          const invAdj = roundCurrency(variance * onHandRatio, 4);
-          const ppv = roundCurrency(variance - invAdj, 4);
-
-          if (Math.abs(invAdj) > 0.0001 && bp.qtyOnHand > 0) {
-            const newAvgCost = Math.max(
-              0,
-              roundCurrency((bp.qtyOnHand * bp.avgCost + invAdj) / bp.qtyOnHand, 4)
-            );
-            await tx
-              .update(branchProducts)
-              .set({ avgCost: toNumeric(newAvgCost, 4), updatedAt: new Date() })
-              .where(eq(branchProducts.id, bp.id));
-          }
-          invAdjustAmount = roundCurrency(invAdjustAmount + invAdj, 4);
-          ppvExpenseAmount = roundCurrency(ppvExpenseAmount + ppv, 4);
-        }
-      }
-    } else {
-      grniClearAmount = subtotal;
+    if (avgCostUpdates.length === 1) {
+      const only = avgCostUpdates[0]!;
+      await tx
+        .update(branchProducts)
+        .set({ avgCost: toNumeric(only.avgCost, 4), updatedAt: new Date() })
+        .where(eq(branchProducts.id, only.id));
+    } else if (avgCostUpdates.length > 1) {
+      const valuesSql = sql.join(
+        avgCostUpdates.map((u) => sql`(${u.id}::uuid, ${toNumeric(u.avgCost, 4)}::numeric)`),
+        sql`, `
+      );
+      await tx.execute(sql`
+        UPDATE branch_products AS bp
+        SET avg_cost = v.avg_cost, updated_at = now()
+        FROM (VALUES ${valuesSql}) AS v(id, avg_cost)
+        WHERE bp.id = v.id
+      `);
     }
 
     const journalLinesSpec: MappedLineSpec[] = [
@@ -354,6 +397,8 @@ export async function createVendorBill(
       referenceNumber: bill.billNumber,
       memo: `Vendor bill ${bill.billNumber}`,
       createdBy: actor.id,
+      preloadedGlMap: glMap,
+      skipBranchCheck: true,
       lines: journalLinesSpec,
     });
 
@@ -491,6 +536,70 @@ export async function createPaymentMade(
       confirmDuplicate: data.confirmDuplicate,
     });
 
+    // Lock and validate ALL allocated bills in 1 set-based query BEFORE acquiring document_sequences lock
+    let allocatedTxSum = 0;
+    let allocatedApBaseSum = 0;
+    const billUpdates: Array<{ id: string; nextPaid: number; nextStatus: string }> = [];
+    const allocationRows: Array<{ billId: string; amount: number }> = [];
+
+    if (data.allocations.length > 0) {
+      const uniqueBillIds = Array.from(new Set(data.allocations.map((a) => a.billId))).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      const billIdListSql = sql.join(
+        uniqueBillIds.map((id) => sql`${id}::uuid`),
+        sql`, `
+      );
+      const lockedBills = await tx.execute<{
+        id: string;
+        currency: string;
+        fx_rate: string;
+        total_amount: string;
+        paid_amount: string;
+        status: string;
+      }>(sql`
+        SELECT id, currency, fx_rate, total_amount, paid_amount, status
+        FROM vendor_bills
+        WHERE company_id = ${companyId}::uuid AND id IN (${billIdListSql})
+        ORDER BY id ASC
+        FOR UPDATE
+      `);
+      const billById = new Map(
+        lockedBills.map((b) => [b.id, { ...b, runningPaid: num(b.paid_amount) }])
+      );
+
+      for (const alloc of data.allocations) {
+        const bill = billById.get(alloc.billId);
+        if (!bill) throw new AppError(404, "Referenced bill not found", "NOT_FOUND");
+        if (bill.status === "Cancelled") throw new AppError(400, "Cannot pay a voided bill", "INVALID_STATUS");
+
+        const balance = num(bill.total_amount) - bill.runningPaid;
+        if (alloc.amount > balance + 0.0001) {
+          throw new AppError(400, "Payment exceeds remaining bill balance", "OVERPAYMENT");
+        }
+
+        const nextPaid = bill.runningPaid + alloc.amount;
+        const nextStatus = nextPaid >= num(bill.total_amount) - 0.0001 ? "Paid" : "Partially Paid";
+        bill.runningPaid = nextPaid;
+
+        allocationRows.push({ billId: bill.id, amount: alloc.amount });
+        allocatedTxSum = roundCurrency(allocatedTxSum + alloc.amount, 4);
+        const billFx = bill.currency.toUpperCase() === data.currency.toUpperCase() ? num(bill.fx_rate) : data.fxRate;
+        allocatedApBaseSum = roundCurrency(allocatedApBaseSum + alloc.amount * billFx, 4);
+
+        const existingUpd = billUpdates.find((u) => u.id === bill.id);
+        if (existingUpd) {
+          existingUpd.nextPaid = nextPaid;
+          existingUpd.nextStatus = nextStatus;
+        } else {
+          billUpdates.push({ id: bill.id, nextPaid, nextStatus });
+        }
+      }
+    }
+
+    const glMap = await getGlAccountMap(tx, companyId);
+
+    // Acquire document_sequences lock as late as possible (right before INSERT)
     const paymentNumber = await nextDocNumber(tx, "PMADE", "PM-", null, companyId);
     const [pm] = await tx
       .insert(paymentsMade)
@@ -511,46 +620,33 @@ export async function createPaymentMade(
       })
       .returning();
 
-    let allocatedTxSum = 0;
-    let allocatedApBaseSum = 0;
-
-    for (const alloc of data.allocations) {
-      const billRows = await tx.execute<{
-        id: string;
-        currency: string;
-        fx_rate: string;
-        total_amount: string;
-        paid_amount: string;
-        status: string;
-      }>(
-        sql`SELECT id, currency, fx_rate, total_amount, paid_amount, status FROM vendor_bills WHERE id = ${alloc.billId} AND company_id = ${companyId} FOR UPDATE`
-      );
-      const bill = billRows[0];
-      if (!bill) throw new AppError(404, "Referenced bill not found", "NOT_FOUND");
-      if (bill.status === "Cancelled") throw new AppError(400, "Cannot pay a voided bill", "INVALID_STATUS");
-
-      const balance = num(bill.total_amount) - num(bill.paid_amount);
-      if (alloc.amount > balance + 0.0001) {
-        throw new AppError(400, "Payment exceeds remaining bill balance", "OVERPAYMENT");
-      }
-
-      const nextPaid = num(bill.paid_amount) + alloc.amount;
-      const nextStatus = nextPaid >= num(bill.total_amount) - 0.0001 ? "Paid" : "Partially Paid";
-
+    if (billUpdates.length === 1) {
+      const only = billUpdates[0]!;
       await tx
         .update(vendorBills)
-        .set({ paidAmount: toNumeric(nextPaid, 4), status: nextStatus, updatedAt: new Date() })
-        .where(and(eq(vendorBills.id, bill.id), eq(vendorBills.companyId, companyId)));
+        .set({ paidAmount: toNumeric(only.nextPaid, 4), status: only.nextStatus as "Paid" | "Partially Paid", updatedAt: new Date() })
+        .where(and(eq(vendorBills.id, only.id), eq(vendorBills.companyId, companyId)));
+    } else if (billUpdates.length > 1) {
+      const valuesSql = sql.join(
+        billUpdates.map((u) => sql`(${u.id}::uuid, ${toNumeric(u.nextPaid, 4)}::numeric, ${u.nextStatus}::text)`),
+        sql`, `
+      );
+      await tx.execute(sql`
+        UPDATE vendor_bills AS vb
+        SET paid_amount = v.paid_amount, status = v.status, updated_at = now()
+        FROM (VALUES ${valuesSql}) AS v(id, paid_amount, status)
+        WHERE vb.id = v.id AND vb.company_id = ${companyId}::uuid
+      `);
+    }
 
-      await tx.insert(paymentMadeAllocations).values({
-        paymentId: pm.id,
-        billId: bill.id,
-        amount: toNumeric(alloc.amount, 4),
-      });
-
-      allocatedTxSum = roundCurrency(allocatedTxSum + alloc.amount, 4);
-      const billFx = bill.currency.toUpperCase() === data.currency.toUpperCase() ? num(bill.fx_rate) : data.fxRate;
-      allocatedApBaseSum = roundCurrency(allocatedApBaseSum + alloc.amount * billFx, 4);
+    if (allocationRows.length > 0) {
+      await tx.insert(paymentMadeAllocations).values(
+        allocationRows.map((a) => ({
+          paymentId: pm.id,
+          billId: a.billId,
+          amount: toNumeric(a.amount, 4),
+        }))
+      );
     }
 
     const unallocatedTx = Math.max(0, roundCurrency(data.amount - allocatedTxSum, 4));
@@ -569,6 +665,8 @@ export async function createPaymentMade(
         referenceNumber: pm.paymentNumber,
         memo: `Payment made ${pm.paymentNumber} (with realized FX)`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "accounts_payable", debit: apDebitBase, fxRate: 1 },
           { mappingKey: "default_cash_bank", credit: cashCreditBase, fxRate: 1 },
@@ -591,6 +689,8 @@ export async function createPaymentMade(
         referenceNumber: pm.paymentNumber,
         memo: `Payment made ${pm.paymentNumber}`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "accounts_payable", debit: data.amount, currency: data.currency, fxRate: data.fxRate },
           { mappingKey: "default_cash_bank", credit: data.amount, currency: data.currency, fxRate: data.fxRate },

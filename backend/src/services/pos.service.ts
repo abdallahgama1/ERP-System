@@ -50,7 +50,7 @@ import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/he
 import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
 import { applyInvoiceEInvoiceMetadata, applyPosReturnEInvoiceMetadata } from "./einvoicing.service.ts";
-import { postMappedJournal, type MappedLineSpec } from "./gl.service.ts";
+import { getGlAccountMap, postMappedJournal, type MappedLineSpec } from "./gl.service.ts";
 import {
   consumeTrackedStock,
   linkConsumedAllocations,
@@ -61,8 +61,11 @@ import { buildBranchScopeCondition, groupByKey } from "./query-helpers.ts";
 import {
   actorCompanyId,
   applyBranchStockMovement,
+  applyBranchStockMovementsBatch,
   assertBranchInCompany,
+  lockBranchProductsBatch,
   parseOrThrow,
+  type StockChangeInput,
   type RequestActor,
 } from "./stock-locks.ts";
 
@@ -960,6 +963,33 @@ export async function executePosCheckoutTx(
     throw new AppError(400, "Tendered amount is less than the POS cart grand total", "INSUFFICIENT_TENDER");
   }
 
+  // Batch-load all line products and batch-lock branch_products BEFORE acquiring document_sequences lock
+  const sortedLines = [...computedLines].sort((a, b) => a.productId.localeCompare(b.productId));
+  const uniqueProductIds = Array.from(new Set(sortedLines.map((l) => l.productId)));
+  const prodRows =
+    uniqueProductIds.length > 0
+      ? await tx
+          .select()
+          .from(products)
+          .where(and(eq(products.companyId, companyId), inArray(products.id, uniqueProductIds)))
+      : [];
+  const prodById = new Map(prodRows.map((p) => [p.id, p]));
+  const stockLockSpecs: Array<{ productId: string; fallbackCost: number }> = [];
+  for (const line of sortedLines) {
+    const prod = prodById.get(line.productId);
+    if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
+    if (prod.itemType !== "non_stock" && prod.itemType !== "service") {
+      stockLockSpecs.push({ productId: line.productId, fallbackCost: num(prod.costPrice) });
+    }
+  }
+
+  const prelockedStock =
+    stockLockSpecs.length > 0
+      ? await lockBranchProductsBatch(tx, terminal.branchId, stockLockSpecs, companyId)
+      : undefined;
+  const glMap = await getGlAccountMap(tx, companyId);
+
+  // Acquire document_sequences lock as late as possible (right before INSERT)
   const invoiceNumber = await nextDocNumber(tx, "POS", "POS-", undefined, companyId);
   const invoiceDate = data.offlineCreatedAt ? new Date(data.offlineCreatedAt) : new Date();
 
@@ -990,98 +1020,125 @@ export async function executePosCheckoutTx(
     })
     .returning();
 
-  // Deduct stock in deterministic productId order to avoid deadlocks
-  const sortedLines = [...computedLines].sort((a, b) => a.productId.localeCompare(b.productId));
   let totalCogsVal = 0;
+  const stockChangeSpecs: StockChangeInput[] = [];
+  const stockChangeMeta: Array<{
+    lineIdx: number;
+    sku: string;
+    quantity: number;
+    tracked: {
+      tracked: boolean;
+      totalCost: number;
+      unitCost: number;
+      allocations: Awaited<ReturnType<typeof consumeTrackedStock>>["allocations"];
+    };
+  }> = [];
 
-  for (const line of sortedLines) {
-    const [prod] = await tx
-      .select()
-      .from(products)
-      .where(and(eq(products.id, line.productId), eq(products.companyId, companyId)))
-      .limit(1);
-    if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
-
-    let unitCostSnapshot = 0;
+  for (let i = 0; i < sortedLines.length; i++) {
+    const line = sortedLines[i]!;
+    const prod = prodById.get(line.productId)!;
     const isStockItem = prod.itemType !== "non_stock" && prod.itemType !== "service";
-    if (isStockItem) {
-      let tracked: {
-        tracked: boolean;
-        totalCost: number;
-        unitCost: number;
-        allocations: Awaited<ReturnType<typeof consumeTrackedStock>>["allocations"];
-      } = { tracked: false, totalCost: 0, unitCost: 0, allocations: [] };
+    if (!isStockItem) continue;
 
-      try {
-        tracked = await consumeTrackedStock(tx, {
-          product: prod,
-          branchId: terminal.branchId,
-          quantity: line.quantity,
-          lotAllocations: line.lotAllocations,
-          serialNumbers: line.serialNumbers,
-          serialNextStatus: "sold",
-          soldInvoiceId: inv.id,
-        });
-      } catch (err) {
-        if (options.allowOfflineNegativeStock) {
-          syncStatus = "reconciled_conflict";
-          conflictReasons.push(`Tracking conflict for ${prod.sku}: ${err instanceof Error ? err.message : "shortfall"}`);
-        } else {
-          throw err;
-        }
-      }
+    let tracked: {
+      tracked: boolean;
+      totalCost: number;
+      unitCost: number;
+      allocations: Awaited<ReturnType<typeof consumeTrackedStock>>["allocations"];
+    } = { tracked: false, totalCost: 0, unitCost: 0, allocations: [] };
 
-      const moved = await applyBranchStockMovement(tx, {
-        companyId,
+    try {
+      tracked = await consumeTrackedStock(tx, {
+        product: prod,
         branchId: terminal.branchId,
-        productId: line.productId,
-        qtyDelta: -line.quantity,
-        fallbackCost: num(prod.costPrice),
-        rejectNegative: !options.allowOfflineNegativeStock,
-        movementType: "sales_invoice",
-        movementUnitCost: tracked.tracked ? tracked.unitCost : undefined,
-        referenceType: "pos_sale",
-        referenceId: inv.id,
-        referenceNumber: inv.invoiceNumber,
-        insufficientStockMessage: `Insufficient stock for ${prod.name}: requested ${line.quantity}`,
-        notes: `POS sale ${inv.invoiceNumber}`,
-        actorId: actor.id,
+        quantity: line.quantity,
+        lotAllocations: line.lotAllocations,
+        serialNumbers: line.serialNumbers,
+        serialNextStatus: "sold",
+        soldInvoiceId: inv.id,
       });
+    } catch (err) {
+      if (options.allowOfflineNegativeStock) {
+        syncStatus = "reconciled_conflict";
+        conflictReasons.push(`Tracking conflict for ${prod.sku}: ${err instanceof Error ? err.message : "shortfall"}`);
+      } else {
+        throw err;
+      }
+    }
 
+    stockChangeMeta.push({ lineIdx: i, sku: prod.sku, quantity: line.quantity, tracked });
+    stockChangeSpecs.push({
+      companyId,
+      branchId: terminal.branchId,
+      productId: line.productId,
+      qtyDelta: -line.quantity,
+      fallbackCost: num(prod.costPrice),
+      rejectNegative: !options.allowOfflineNegativeStock,
+      movementType: "sales_invoice",
+      movementUnitCost: tracked.tracked ? tracked.unitCost : undefined,
+      referenceType: "pos_sale",
+      referenceId: inv.id,
+      referenceNumber: inv.invoiceNumber,
+      insufficientStockMessage: `Insufficient stock for ${prod.name}: requested ${line.quantity}`,
+      notes: `POS sale ${inv.invoiceNumber}`,
+      actorId: actor.id,
+    });
+  }
+
+  const lineUnitCosts = new Array<number>(sortedLines.length).fill(0);
+  if (stockChangeSpecs.length > 0) {
+    const movedList = await applyBranchStockMovementsBatch(tx, terminal.branchId, stockChangeSpecs, {
+      companyId,
+      prelocked: prelockedStock,
+    });
+    for (let k = 0; k < movedList.length; k++) {
+      const moved = movedList[k]!;
+      const meta = stockChangeMeta[k]!;
       if (moved.rawNewQty < -0.0001) {
         syncStatus = "reconciled_conflict";
         conflictReasons.push(
-          `Offline stock shortfall on ${prod.sku}: available ${moved.previousQty}, sold ${line.quantity}`
+          `Offline stock shortfall on ${meta.sku}: available ${moved.previousQty}, sold ${meta.quantity}`
         );
       }
-
-      if (tracked.tracked) {
-        await linkConsumedAllocations(tx, moved.movementId, tracked.allocations);
+      if (meta.tracked.tracked) {
+        await linkConsumedAllocations(tx, moved.movementId, meta.tracked.allocations);
       }
-      unitCostSnapshot = tracked.tracked ? tracked.unitCost : moved.movementCost;
+      lineUnitCosts[meta.lineIdx] = meta.tracked.tracked ? meta.tracked.unitCost : moved.movementCost;
       totalCogsVal = roundCurrency(
-        totalCogsVal + (tracked.tracked ? tracked.totalCost : Math.abs(moved.totalValueDelta)),
+        totalCogsVal + (meta.tracked.tracked ? meta.tracked.totalCost : Math.abs(moved.totalValueDelta)),
         4
       );
     }
+  }
 
-    const [insertedLine] = await tx
+  if (sortedLines.length > 0) {
+    const insertedLines = await tx
       .insert(salesInvoiceLines)
-      .values({
-        invoiceId: inv.id,
-        productId: line.productId,
-        description: line.description || prod.name,
-        quantity: toNumeric(line.quantity, 4),
-        unitPrice: toNumeric(line.unitPrice, 4),
-        unitCostSnapshot: toNumeric(unitCostSnapshot, 4),
-        discount: toNumeric(line.discount, 4),
-        taxRate: toNumeric(line.taxRate, 4),
-        taxAmount: toNumeric(line.taxAmount, 4),
-        lineTotal: toNumeric(line.lineTotal, 4),
-      })
+      .values(
+        sortedLines.map((line, i) => {
+          const prod = prodById.get(line.productId)!;
+          return {
+            invoiceId: inv.id,
+            productId: line.productId,
+            description: line.description || prod.name,
+            quantity: toNumeric(line.quantity, 4),
+            unitPrice: toNumeric(line.unitPrice, 4),
+            unitCostSnapshot: toNumeric(lineUnitCosts[i] ?? 0, 4),
+            discount: toNumeric(line.discount, 4),
+            taxRate: toNumeric(line.taxRate, 4),
+            taxAmount: toNumeric(line.taxAmount, 4),
+            lineTotal: toNumeric(line.lineTotal, 4),
+          };
+        })
+      )
       .returning({ id: salesInvoiceLines.id });
-    (line as { id?: string; description: string }).id = insertedLine.id;
-    line.description = line.description || prod.name;
+
+    for (let i = 0; i < sortedLines.length; i++) {
+      const line = sortedLines[i]!;
+      const prod = prodById.get(line.productId)!;
+      (line as { id?: string; description: string }).id = insertedLines[i]!.id;
+      line.description = line.description || prod.name;
+    }
   }
 
   if (syncStatus === "reconciled_conflict") {
@@ -1152,6 +1209,8 @@ export async function executePosCheckoutTx(
       referenceNumber: inv.invoiceNumber,
       memo: `POS sale ${inv.invoiceNumber}`,
       createdBy: actor.id,
+      preloadedGlMap: glMap,
+      skipBranchCheck: true,
       lines: glLines,
     });
   }
@@ -1166,6 +1225,8 @@ export async function executePosCheckoutTx(
       referenceNumber: inv.invoiceNumber,
       memo: `POS sale COGS ${inv.invoiceNumber}`,
       createdBy: actor.id,
+      preloadedGlMap: glMap,
+      skipBranchCheck: true,
       lines: [
         { mappingKey: "cogs", debit: totalCogsVal },
         { mappingKey: "inventory_asset", credit: totalCogsVal },

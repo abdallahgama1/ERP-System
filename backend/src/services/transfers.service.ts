@@ -12,9 +12,11 @@ import { groupByKey } from "./query-helpers.ts";
 import {
   actorCompanyId,
   applyBranchStockMovement,
-  assertBranchInCompany,
-  lockBranchProduct,
+  applyBranchStockMovementsBatch,
+  assertBranchesInCompany,
+  lockBranchProductsBatch,
   type RequestActor,
+  type StockChangeInput,
 } from "./stock-locks.ts";
 
 export async function listTransfers(db: AppDatabase, actor: RequestActor) {
@@ -83,23 +85,39 @@ export async function createTransfer(
   assertBranchAccess(actor, data.fromBranchId);
 
   return db.transaction(async (tx) => {
-    await assertBranchInCompany(tx, data.fromBranchId, companyId);
-    await assertBranchInCompany(tx, data.toBranchId, companyId);
+    await assertBranchesInCompany(tx, [data.fromBranchId, data.toBranchId], companyId);
 
     const sortedLines = [...data.lines].sort((a, b) => a.productId.localeCompare(b.productId));
-    const transferNumber = await nextDocNumber(tx, "TRF", "TRF-", null, companyId);
     const wantsDispatch = data.status === "In Transit";
+
+    // Batch-load all products and batch-lock source branch_products BEFORE acquiring document_sequences lock
+    const uniqueProdIds = Array.from(new Set(sortedLines.map((l) => l.productId)));
+    const prodRows = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.companyId, companyId), inArray(products.id, uniqueProdIds)));
+    const rawProdById = new Map(prodRows.map((p) => [p.id, p]));
+    for (const line of sortedLines) {
+      if (!rawProdById.has(line.productId)) {
+        throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
+      }
+    }
+
+    const lockedSourceMap = await lockBranchProductsBatch(
+      tx,
+      data.fromBranchId,
+      sortedLines.map((l) => ({
+        productId: l.productId,
+        fallbackCost: num(rawProdById.get(l.productId)!.costPrice),
+      })),
+      companyId
+    );
 
     let estimatedVal = 0;
     const prodMap = new Map<string, { prod: typeof products.$inferSelect; cost: number }>();
     for (const line of sortedLines) {
-      const [prod] = await tx
-        .select()
-        .from(products)
-        .where(and(eq(products.id, line.productId), eq(products.companyId, companyId)))
-        .limit(1);
-      if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
-      const locked = await lockBranchProduct(tx, data.fromBranchId, line.productId, num(prod.costPrice), companyId);
+      const prod = rawProdById.get(line.productId)!;
+      const locked = lockedSourceMap.get(line.productId)!;
       const unitCost = locked.avgCost > 0 ? locked.avgCost : num(prod.costPrice);
       prodMap.set(line.productId, { prod, cost: unitCost });
       estimatedVal += line.quantity * unitCost;
@@ -108,6 +126,9 @@ export async function createTransfer(
     const needsApproval =
       wantsDispatch && Boolean(await checkApprovalRequired(tx, "stock_transfer", estimatedVal, companyId));
     const isDispatching = wantsDispatch && !needsApproval;
+
+    // Acquire document_sequences lock as late as possible (right before INSERT)
+    const transferNumber = await nextDocNumber(tx, "TRF", "TRF-", null, companyId);
 
     const [tr] = await tx
       .insert(stockTransfers)
@@ -126,11 +147,15 @@ export async function createTransfer(
       .returning();
 
     let totalDispatchedVal = 0;
+    const lineUnitCosts = sortedLines.map((l) => prodMap.get(l.productId)!.cost);
 
-    for (const line of sortedLines) {
-      const meta = prodMap.get(line.productId)!;
-      let unitCost = meta.cost;
-      if (isDispatching) {
+    if (isDispatching && sortedLines.length > 0) {
+      const stockChangeSpecs: StockChangeInput[] = [];
+      const trackedMetas: Array<{ lineIdx: number; tracked: Awaited<ReturnType<typeof consumeTrackedStock>> }> = [];
+
+      for (let i = 0; i < sortedLines.length; i++) {
+        const line = sortedLines[i]!;
+        const meta = prodMap.get(line.productId)!;
         const tracked = await consumeTrackedStock(tx, {
           companyId,
           product: meta.prod,
@@ -140,13 +165,13 @@ export async function createTransfer(
           serialNumbers: line.serialNumbers,
           serialNextStatus: "in_transit",
         });
-
-        const moved = await applyBranchStockMovement(tx, {
+        trackedMetas.push({ lineIdx: i, tracked });
+        stockChangeSpecs.push({
           companyId,
           branchId: data.fromBranchId,
           productId: line.productId,
           qtyDelta: -line.quantity,
-          fallbackCost: unitCost,
+          fallbackCost: meta.cost,
           movementType: "transfer_out",
           movementUnitCost: tracked.tracked ? tracked.unitCost : undefined,
           referenceType: "transfer",
@@ -156,21 +181,34 @@ export async function createTransfer(
           notes: `Dispatched transfer ${tr.transferNumber}`,
           actorId: actor.id,
         });
-        if (tracked.tracked) {
-          await linkConsumedAllocations(tx, moved.movementId, tracked.allocations);
-        }
-        unitCost = tracked.tracked ? tracked.unitCost : moved.movementCost;
-        totalDispatchedVal += tracked.tracked ? tracked.totalCost : Math.abs(moved.totalValueDelta);
       }
 
-      await tx.insert(stockTransferLines).values({
-        transferId: tr.id,
-        productId: line.productId,
-        qtySent: toNumeric(line.quantity, 4),
-        qtyReceived: "0",
-        unitCost: toNumeric(unitCost, 4),
-        notes: line.notes,
+      const movedList = await applyBranchStockMovementsBatch(tx, data.fromBranchId, stockChangeSpecs, {
+        companyId,
+        prelocked: lockedSourceMap,
       });
+      for (let k = 0; k < movedList.length; k++) {
+        const moved = movedList[k]!;
+        const meta = trackedMetas[k]!;
+        if (meta.tracked.tracked) {
+          await linkConsumedAllocations(tx, moved.movementId, meta.tracked.allocations);
+        }
+        lineUnitCosts[meta.lineIdx] = meta.tracked.tracked ? meta.tracked.unitCost : moved.movementCost;
+        totalDispatchedVal += meta.tracked.tracked ? meta.tracked.totalCost : Math.abs(moved.totalValueDelta);
+      }
+    }
+
+    if (sortedLines.length > 0) {
+      await tx.insert(stockTransferLines).values(
+        sortedLines.map((line, i) => ({
+          transferId: tr.id,
+          productId: line.productId,
+          qtySent: toNumeric(line.quantity, 4),
+          qtyReceived: "0",
+          unitCost: toNumeric(lineUnitCosts[i]!, 4),
+          notes: line.notes,
+        }))
+      );
     }
 
     if (needsApproval) {

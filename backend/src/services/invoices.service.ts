@@ -20,14 +20,17 @@ import { assertBranchAccess } from "../middleware/auth.ts";
 import { assertCustomerCreditLimit } from "./credit-limit.service.ts";
 import { assertNoDuplicateSalesInvoice } from "./duplicate-guard.ts";
 import { applyInvoiceEInvoiceMetadata } from "./einvoicing.service.ts";
-import { postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
+import { getGlAccountMap, postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
 import { consumeTrackedStock, linkConsumedAllocations } from "./lots-serials.service.ts";
 import { groupByKey, listBranchScopedPaginated } from "./query-helpers.ts";
 import {
   actorCompanyId,
   applyBranchStockMovement,
+  applyBranchStockMovementsBatch,
   assertBranchInCompany,
+  lockBranchProductsBatch,
   type RequestActor,
+  type StockChangeInput,
 } from "./stock-locks.ts";
 
 export interface SalesInvoiceListQuery {
@@ -205,13 +208,17 @@ export async function createSalesInvoice(
     }
 
     const lineProdIds = Array.from(new Set(data.lines.map((l) => l.productId).filter((pid): pid is string => Boolean(pid))));
+    const productsById = new Map<string, typeof products.$inferSelect>();
     if (lineProdIds.length > 0) {
       const validProds = await tx
-        .select({ id: products.id })
+        .select()
         .from(products)
         .where(and(eq(products.companyId, companyId), inArray(products.id, lineProdIds)));
       if (validProds.length !== lineProdIds.length) {
         throw new AppError(404, "One or more products not found in active company", "NOT_FOUND");
+      }
+      for (const p of validProds) {
+        productsById.set(p.id, p);
       }
     }
 
@@ -236,11 +243,36 @@ export async function createSalesInvoice(
       confirmDuplicate: data.confirmDuplicate,
     });
 
-    const invoiceNumber = await nextDocNumber(tx, "INV", "INV-", null, companyId);
-
-    if (data.status === "Sent") {
+    const shouldDeduct = data.status === "Sent";
+    if (shouldDeduct) {
       await assertCustomerCreditLimit(tx, data.customerId, subtotal + taxTotal, data.soId ?? null, companyId);
     }
+
+    const sorted = [...computedLines].sort((a, b) => (a.productId ?? "").localeCompare(b.productId ?? ""));
+
+    // Batch-lock branch_products BEFORE acquiring document_sequences row lock so stock validation
+    // and lock contention never stretch sequence lock hold time.
+    const stockItemsToLock: Array<{ productId: string; fallbackCost: number }> = [];
+    if (shouldDeduct) {
+      for (const line of sorted) {
+        if (!line.productId) continue;
+        const prod = productsById.get(line.productId);
+        if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
+        if (prod.itemType !== "non_stock" && prod.itemType !== "service") {
+          stockItemsToLock.push({ productId: line.productId, fallbackCost: num(prod.costPrice) });
+        }
+      }
+    }
+    const prelockedStock =
+      shouldDeduct && stockItemsToLock.length > 0
+        ? await lockBranchProductsBatch(tx, data.branchId, stockItemsToLock, companyId)
+        : undefined;
+
+    // Pre-fetch GL map before acquiring sequence lock so sequence lock is held only for final writes
+    const glMap = shouldDeduct ? await getGlAccountMap(tx, companyId) : undefined;
+
+    // Acquire document_sequences lock as late as possible (right before INSERT)
+    const invoiceNumber = await nextDocNumber(tx, "INV", "INV-", null, companyId);
 
     const [inv] = await tx
       .insert(salesInvoices)
@@ -251,7 +283,7 @@ export async function createSalesInvoice(
         branchId: data.branchId,
         soId: data.soId ?? null,
         status: data.status,
-        invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : new Date(),
+        invoiceDate,
         dueDate: new Date(data.dueDate),
         currency: data.currency,
         fxRate: toNumeric(data.fxRate, 6),
@@ -263,68 +295,83 @@ export async function createSalesInvoice(
       })
       .returning();
 
-    const shouldDeduct = data.status === "Sent";
-    const sorted = [...computedLines].sort((a, b) => (a.productId ?? "").localeCompare(b.productId ?? ""));
     let totalCogsVal = 0;
+    const stockChangeSpecs: StockChangeInput[] = [];
+    const stockChangeMeta: Array<{
+      lineIdx: number;
+      tracked: Awaited<ReturnType<typeof consumeTrackedStock>>;
+    }> = [];
 
-    for (const line of sorted) {
-      let unitCostSnapshot = 0;
-      if (line.productId && shouldDeduct) {
-        const [prod] = await tx
-          .select()
-          .from(products)
-          .where(and(eq(products.id, line.productId), eq(products.companyId, companyId)))
-          .limit(1);
-        if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
-
+    if (shouldDeduct) {
+      for (let i = 0; i < sorted.length; i++) {
+        const line = sorted[i]!;
+        if (!line.productId) continue;
+        const prod = productsById.get(line.productId)!;
         const isStockItem = prod.itemType !== "non_stock" && prod.itemType !== "service";
-        if (isStockItem) {
-          const tracked = await consumeTrackedStock(tx, {
-            companyId,
-            product: prod,
-            branchId: data.branchId,
-            quantity: line.quantity,
-            lotAllocations: line.lotAllocations,
-            serialNumbers: line.serialNumbers,
-            serialNextStatus: "sold",
-            soldInvoiceId: inv.id,
-          });
+        if (!isStockItem) continue;
 
-          const moved = await applyBranchStockMovement(tx, {
-            companyId,
-            branchId: data.branchId,
-            productId: line.productId,
-            qtyDelta: -line.quantity,
-            fallbackCost: num(prod.costPrice),
-            movementType: "sales_invoice",
-            movementUnitCost: tracked.tracked ? tracked.unitCost : undefined,
-            referenceType: "sales_invoice",
-            referenceId: inv.id,
-            referenceNumber: inv.invoiceNumber,
-            insufficientStockMessage: `Insufficient stock for ${prod.name}: requested ${line.quantity}`,
-            notes: `Sales invoice ${inv.invoiceNumber}`,
-            actorId: actor.id,
-          });
-          if (tracked.tracked) {
-            await linkConsumedAllocations(tx, moved.movementId, tracked.allocations);
-          }
-          unitCostSnapshot = tracked.tracked ? tracked.unitCost : moved.movementCost;
-          totalCogsVal += tracked.tracked ? tracked.totalCost : Math.abs(moved.totalValueDelta);
-        }
+        const tracked = await consumeTrackedStock(tx, {
+          companyId,
+          product: prod,
+          branchId: data.branchId,
+          quantity: line.quantity,
+          lotAllocations: line.lotAllocations,
+          serialNumbers: line.serialNumbers,
+          serialNextStatus: "sold",
+          soldInvoiceId: inv.id,
+        });
+
+        stockChangeMeta.push({ lineIdx: i, tracked });
+        stockChangeSpecs.push({
+          companyId,
+          branchId: data.branchId,
+          productId: line.productId,
+          qtyDelta: -line.quantity,
+          fallbackCost: num(prod.costPrice),
+          movementType: "sales_invoice",
+          movementUnitCost: tracked.tracked ? tracked.unitCost : undefined,
+          referenceType: "sales_invoice",
+          referenceId: inv.id,
+          referenceNumber: inv.invoiceNumber,
+          insufficientStockMessage: `Insufficient stock for ${prod.name}: requested ${line.quantity}`,
+          notes: `Sales invoice ${inv.invoiceNumber}`,
+          actorId: actor.id,
+        });
       }
+    }
 
-      await tx.insert(salesInvoiceLines).values({
-        invoiceId: inv.id,
-        productId: line.productId ?? null,
-        description: line.description,
-        quantity: toNumeric(line.quantity, 4),
-        unitPrice: toNumeric(line.unitPrice, 4),
-        unitCostSnapshot: toNumeric(unitCostSnapshot, 4),
-        discount: toNumeric(line.discount, 4),
-        taxRate: toNumeric(line.taxRate, 4),
-        taxAmount: toNumeric(line.taxAmount, 4),
-        lineTotal: toNumeric(line.lineTotal, 4),
+    const lineUnitCosts = new Array<number>(sorted.length).fill(0);
+    if (stockChangeSpecs.length > 0) {
+      const movedList = await applyBranchStockMovementsBatch(tx, data.branchId, stockChangeSpecs, {
+        companyId,
+        prelocked: prelockedStock,
       });
+      for (let k = 0; k < movedList.length; k++) {
+        const moved = movedList[k]!;
+        const meta = stockChangeMeta[k]!;
+        if (meta.tracked.tracked) {
+          await linkConsumedAllocations(tx, moved.movementId, meta.tracked.allocations);
+        }
+        lineUnitCosts[meta.lineIdx] = meta.tracked.tracked ? meta.tracked.unitCost : moved.movementCost;
+        totalCogsVal += meta.tracked.tracked ? meta.tracked.totalCost : Math.abs(moved.totalValueDelta);
+      }
+    }
+
+    if (sorted.length > 0) {
+      await tx.insert(salesInvoiceLines).values(
+        sorted.map((line, i) => ({
+          invoiceId: inv.id,
+          productId: line.productId ?? null,
+          description: line.description,
+          quantity: toNumeric(line.quantity, 4),
+          unitPrice: toNumeric(line.unitPrice, 4),
+          unitCostSnapshot: toNumeric(lineUnitCosts[i] ?? 0, 4),
+          discount: toNumeric(line.discount, 4),
+          taxRate: toNumeric(line.taxRate, 4),
+          taxAmount: toNumeric(line.taxAmount, 4),
+          lineTotal: toNumeric(line.lineTotal, 4),
+        }))
+      );
     }
 
     if (shouldDeduct) {
@@ -337,6 +384,8 @@ export async function createSalesInvoice(
         referenceNumber: inv.invoiceNumber,
         memo: `Sales invoice ${inv.invoiceNumber}`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "accounts_receivable", debit: subtotal + taxTotal, currency: data.currency, fxRate: data.fxRate },
           { mappingKey: "sales_revenue", credit: subtotal, currency: data.currency, fxRate: data.fxRate },
@@ -354,6 +403,8 @@ export async function createSalesInvoice(
           referenceNumber: inv.invoiceNumber,
           memo: `Sales invoice COGS ${inv.invoiceNumber}`,
           createdBy: actor.id,
+          preloadedGlMap: glMap,
+          skipBranchCheck: true,
           lines: [
             { mappingKey: "cogs", debit: totalCogsVal },
             { mappingKey: "inventory_asset", credit: totalCogsVal },

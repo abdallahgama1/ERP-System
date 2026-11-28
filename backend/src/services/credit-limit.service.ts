@@ -1,14 +1,6 @@
 import { roundCurrency } from "@erp/shared";
-import { and, eq, ne, notInArray, sql } from "drizzle-orm";
-import {
-  DEFAULT_COMPANY_ID,
-  receivedPaymentAllocations,
-  receivedPayments,
-  retainerInvoices,
-  salesInvoices,
-  salesOrders,
-  salesReturns,
-} from "../../drizzle/schema.ts";
+import { sql } from "drizzle-orm";
+import { DEFAULT_COMPANY_ID } from "../../drizzle/schema.ts";
 import type { DbOrTx } from "../auth/permissions.ts";
 import { AppError, num } from "../db/helpers.ts";
 
@@ -25,7 +17,7 @@ export interface CustomerCreditSummary {
 export async function getCustomerCreditSummary(
   tx: DbOrTx,
   customerId: string,
-  options: { lock?: boolean; excludeSoId?: string | null; companyId?: string } = {}
+  options: { lock?: boolean; excludeSoId?: string | null; companyId?: string; skipExposureIfUnlimited?: boolean } = {}
 ): Promise<CustomerCreditSummary> {
   const lockClause = options.lock ? sql`FOR UPDATE` : sql``;
   const companyFilter = options.companyId ? sql`AND company_id = ${options.companyId}` : sql``;
@@ -50,99 +42,85 @@ export async function getCustomerCreditSummary(
   const companyId = options.companyId || cust.company_id || DEFAULT_COMPANY_ID;
   const creditLimit = cust.credit_limit === null ? null : num(cust.credit_limit);
 
-  const [arRow] = await tx
-    .select({
-      openAr: sql<string>`coalesce(sum(greatest(0, ${salesInvoices.totalAmount} - ${salesInvoices.paidAmount} - ${salesInvoices.creditAppliedAmount} - ${salesInvoices.retainerAppliedAmount})), 0)`,
-    })
-    .from(salesInvoices)
-    .where(
-      and(
-        eq(salesInvoices.companyId, companyId),
-        eq(salesInvoices.customerId, customerId),
-        notInArray(salesInvoices.status, ["Draft", "Cancelled", "Paid"])
-      )
-    );
+  if (options.skipExposureIfUnlimited && creditLimit === null) {
+    return {
+      customerId: cust.id,
+      customerName: cust.name,
+      creditLimit: null,
+      openAr: 0,
+      unbilledConfirmedSo: 0,
+      unappliedCredits: 0,
+      currentExposure: 0,
+    };
+  }
 
-  const soExclude = options.excludeSoId
-    ? and(
-        eq(salesOrders.companyId, companyId),
-        eq(salesOrders.customerId, customerId),
-        ne(salesOrders.id, options.excludeSoId),
-        sql`${salesOrders.status} IN ('Confirmed', 'Partially Fulfilled')`,
-        sql`NOT EXISTS (SELECT 1 FROM sales_invoices si WHERE si.so_id = ${salesOrders.id} AND si.company_id = ${companyId} AND si.status <> 'Cancelled')`
-      )
-    : and(
-        eq(salesOrders.companyId, companyId),
-        eq(salesOrders.customerId, customerId),
-        sql`${salesOrders.status} IN ('Confirmed', 'Partially Fulfilled')`,
-        sql`NOT EXISTS (SELECT 1 FROM sales_invoices si WHERE si.so_id = ${salesOrders.id} AND si.company_id = ${companyId} AND si.status <> 'Cancelled')`
-      );
+  const excludeSoClause = options.excludeSoId ? sql`AND so.id <> ${options.excludeSoId}::uuid` : sql``;
+  const [agg] = await tx.execute<{
+    open_ar: string;
+    unbilled_so: string;
+    total_paid: string;
+    total_allocated: string;
+    open_credit_notes: string;
+    unapplied_ret: string;
+  }>(sql`
+    SELECT
+      (
+        SELECT coalesce(sum(greatest(0, si.total_amount - si.paid_amount - si.credit_applied_amount - si.retainer_applied_amount)), 0)
+        FROM sales_invoices si
+        WHERE si.company_id = ${companyId}::uuid
+          AND si.customer_id = ${customerId}::uuid
+          AND si.status NOT IN ('Draft', 'Cancelled', 'Paid')
+      ) AS open_ar,
+      (
+        SELECT coalesce(sum(so.total_amount), 0)
+        FROM sales_orders so
+        WHERE so.company_id = ${companyId}::uuid
+          AND so.customer_id = ${customerId}::uuid
+          ${excludeSoClause}
+          AND so.status IN ('Confirmed', 'Partially Fulfilled')
+          AND NOT EXISTS (
+            SELECT 1 FROM sales_invoices si
+            WHERE si.so_id = so.id
+              AND si.company_id = ${companyId}::uuid
+              AND si.status <> 'Cancelled'
+          )
+      ) AS unbilled_so,
+      (
+        SELECT coalesce(sum(rp.amount), 0)
+        FROM received_payments rp
+        WHERE rp.company_id = ${companyId}::uuid
+          AND rp.customer_id = ${customerId}::uuid
+          AND rp.status = 'Posted'
+      ) AS total_paid,
+      (
+        SELECT coalesce(sum(rpa.amount), 0)
+        FROM received_payment_allocations rpa
+        INNER JOIN received_payments rp ON rp.id = rpa.payment_id
+        WHERE rp.company_id = ${companyId}::uuid
+          AND rp.customer_id = ${customerId}::uuid
+          AND rp.status = 'Posted'
+      ) AS total_allocated,
+      (
+        SELECT coalesce(sum(greatest(0, sr.total_amount - sr.applied_amount)), 0)
+        FROM sales_returns sr
+        WHERE sr.company_id = ${companyId}::uuid
+          AND sr.customer_id = ${customerId}::uuid
+          AND sr.status <> 'Cancelled'
+      ) AS open_credit_notes,
+      (
+        SELECT coalesce(sum(greatest(0, ri.paid_amount - ri.applied_amount)), 0)
+        FROM retainer_invoices ri
+        WHERE ri.company_id = ${companyId}::uuid
+          AND ri.customer_id = ${customerId}::uuid
+          AND ri.status IN ('Paid', 'Partially Applied')
+      ) AS unapplied_ret
+  `);
 
-  const [soRow] = await tx
-    .select({
-      unbilledSo: sql<string>`coalesce(sum(${salesOrders.totalAmount}), 0)`,
-    })
-    .from(salesOrders)
-    .where(soExclude);
-
-  const [payRow] = await tx
-    .select({
-      totalPaid: sql<string>`coalesce(sum(${receivedPayments.amount}), 0)`,
-    })
-    .from(receivedPayments)
-    .where(
-      and(
-        eq(receivedPayments.companyId, companyId),
-        eq(receivedPayments.customerId, customerId),
-        eq(receivedPayments.status, "Posted")
-      )
-    );
-
-  const [allocRow] = await tx
-    .select({
-      totalAllocated: sql<string>`coalesce(sum(${receivedPaymentAllocations.amount}), 0)`,
-    })
-    .from(receivedPaymentAllocations)
-    .innerJoin(receivedPayments, eq(receivedPaymentAllocations.paymentId, receivedPayments.id))
-    .where(
-      and(
-        eq(receivedPayments.companyId, companyId),
-        eq(receivedPayments.customerId, customerId),
-        eq(receivedPayments.status, "Posted")
-      )
-    );
-
-  const [cnRow] = await tx
-    .select({
-      openCreditNotes: sql<string>`coalesce(sum(greatest(0, ${salesReturns.totalAmount} - ${salesReturns.appliedAmount})), 0)`,
-    })
-    .from(salesReturns)
-    .where(
-      and(
-        eq(salesReturns.companyId, companyId),
-        eq(salesReturns.customerId, customerId),
-        ne(salesReturns.status, "Cancelled")
-      )
-    );
-
-  const [retRow] = await tx
-    .select({
-      unappliedRet: sql<string>`coalesce(sum(greatest(0, ${retainerInvoices.paidAmount} - ${retainerInvoices.appliedAmount})), 0)`,
-    })
-    .from(retainerInvoices)
-    .where(
-      and(
-        eq(retainerInvoices.companyId, companyId),
-        eq(retainerInvoices.customerId, customerId),
-        sql`${retainerInvoices.status} IN ('Paid', 'Partially Applied')`
-      )
-    );
-
-  const openAr = roundCurrency(num(arRow?.openAr), 4);
-  const unbilledConfirmedSo = roundCurrency(num(soRow?.unbilledSo), 4);
-  const unappliedPay = Math.max(0, roundCurrency(num(payRow?.totalPaid) - num(allocRow?.totalAllocated), 4));
+  const openAr = roundCurrency(num(agg?.open_ar), 4);
+  const unbilledConfirmedSo = roundCurrency(num(agg?.unbilled_so), 4);
+  const unappliedPay = Math.max(0, roundCurrency(num(agg?.total_paid) - num(agg?.total_allocated), 4));
   const unappliedCredits = roundCurrency(
-    unappliedPay + num(cnRow?.openCreditNotes) + num(retRow?.unappliedRet),
+    unappliedPay + num(agg?.open_credit_notes) + num(agg?.unapplied_ret),
     4
   );
   const currentExposure = Math.max(0, roundCurrency(openAr + unbilledConfirmedSo - unappliedCredits, 4));
@@ -169,7 +147,12 @@ export async function assertCustomerCreditLimit(
   excludeSoId?: string | null,
   companyId?: string
 ): Promise<CustomerCreditSummary> {
-  const summary = await getCustomerCreditSummary(tx, customerId, { lock: true, excludeSoId, companyId });
+  const summary = await getCustomerCreditSummary(tx, customerId, {
+    lock: true,
+    excludeSoId,
+    companyId,
+    skipExposureIfUnlimited: true,
+  });
   if (summary.creditLimit === null) {
     return summary;
   }

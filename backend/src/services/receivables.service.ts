@@ -25,13 +25,15 @@ import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
 import { assertNoDuplicateReceivedPayment } from "./duplicate-guard.ts";
 import { applySalesReturnEInvoiceMetadata } from "./einvoicing.service.ts";
-import { postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
+import { getGlAccountMap, postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
 import { buildBranchScopeCondition, groupByKey, listBranchScoped } from "./query-helpers.ts";
 import {
   actorCompanyId,
-  applyBranchStockMovement,
+  applyBranchStockMovementsBatch,
   assertBranchInCompany,
+  lockBranchProductsBatch,
   type RequestActor,
+  type StockChangeInput,
 } from "./stock-locks.ts";
 
 export async function listReceivedPayments(db: AppDatabase, actor: RequestActor) {
@@ -101,6 +103,80 @@ export async function createReceivedPayment(
       confirmDuplicate: data.confirmDuplicate,
     });
 
+    // Lock and validate ALL allocated invoices in 1 set-based query BEFORE acquiring document_sequences lock
+    let allocatedTxSum = 0;
+    let allocatedArBaseSum = 0;
+    const invoiceUpdates: Array<{ id: string; nextPaid: number; nextStatus: string }> = [];
+    const allocationRows: Array<{ invoiceId: string; amount: number }> = [];
+
+    if (data.allocations.length > 0) {
+      const uniqueInvIds = Array.from(new Set(data.allocations.map((a) => a.invoiceId))).sort((a, b) =>
+        a.localeCompare(b)
+      );
+      const invIdListSql = sql.join(
+        uniqueInvIds.map((id) => sql`${id}::uuid`),
+        sql`, `
+      );
+      const lockedInvs = await tx.execute<{
+        id: string;
+        currency: string;
+        fx_rate: string;
+        total_amount: string;
+        paid_amount: string;
+        credit_applied_amount: string;
+        retainer_applied_amount: string;
+        status: string;
+      }>(sql`
+        SELECT id, currency, fx_rate, total_amount, paid_amount, credit_applied_amount, retainer_applied_amount, status
+        FROM sales_invoices
+        WHERE company_id = ${companyId}::uuid AND id IN (${invIdListSql})
+        ORDER BY id ASC
+        FOR UPDATE
+      `);
+      const invById = new Map(
+        lockedInvs.map((inv) => [
+          inv.id,
+          {
+            ...inv,
+            runningPaid: num(inv.paid_amount),
+          },
+        ])
+      );
+
+      for (const alloc of data.allocations) {
+        const inv = invById.get(alloc.invoiceId);
+        if (!inv) throw new AppError(404, "Referenced invoice not found", "NOT_FOUND");
+        if (inv.status === "Cancelled") throw new AppError(400, "Cannot apply payment to voided invoice", "INVALID_STATUS");
+
+        const settled = inv.runningPaid + num(inv.credit_applied_amount) + num(inv.retainer_applied_amount);
+        const balance = num(inv.total_amount) - settled;
+        if (alloc.amount > balance + 0.0001) {
+          throw new AppError(400, "Payment allocation exceeds invoice balance", "OVERPAYMENT");
+        }
+
+        const nextPaid = inv.runningPaid + alloc.amount;
+        const nextTotalSettled = settled + alloc.amount;
+        const nextStatus = nextTotalSettled >= num(inv.total_amount) - 0.0001 ? "Paid" : "Partially Paid";
+        inv.runningPaid = nextPaid;
+
+        allocationRows.push({ invoiceId: inv.id, amount: alloc.amount });
+        allocatedTxSum = roundCurrency(allocatedTxSum + alloc.amount, 4);
+        const invFx = inv.currency.toUpperCase() === data.currency.toUpperCase() ? num(inv.fx_rate) : data.fxRate;
+        allocatedArBaseSum = roundCurrency(allocatedArBaseSum + alloc.amount * invFx, 4);
+
+        const existingUpd = invoiceUpdates.find((u) => u.id === inv.id);
+        if (existingUpd) {
+          existingUpd.nextPaid = nextPaid;
+          existingUpd.nextStatus = nextStatus;
+        } else {
+          invoiceUpdates.push({ id: inv.id, nextPaid, nextStatus });
+        }
+      }
+    }
+
+    const glMap = await getGlAccountMap(tx, companyId);
+
+    // Acquire document_sequences lock as late as possible (right before INSERT)
     const paymentNumber = await nextDocNumber(tx, "RPAY", "RP-", null, companyId);
     const [rp] = await tx
       .insert(receivedPayments)
@@ -121,51 +197,33 @@ export async function createReceivedPayment(
       })
       .returning();
 
-    let allocatedTxSum = 0;
-    let allocatedArBaseSum = 0;
-
-    for (const alloc of data.allocations) {
-      const invRows = await tx.execute<{
-        id: string;
-        currency: string;
-        fx_rate: string;
-        total_amount: string;
-        paid_amount: string;
-        credit_applied_amount: string;
-        retainer_applied_amount: string;
-        status: string;
-      }>(sql`
-        SELECT id, currency, fx_rate, total_amount, paid_amount, credit_applied_amount, retainer_applied_amount, status
-        FROM sales_invoices WHERE id = ${alloc.invoiceId} AND company_id = ${companyId} FOR UPDATE
-      `);
-      const inv = invRows[0];
-      if (!inv) throw new AppError(404, "Referenced invoice not found", "NOT_FOUND");
-      if (inv.status === "Cancelled") throw new AppError(400, "Cannot apply payment to voided invoice", "INVALID_STATUS");
-
-      const settled = num(inv.paid_amount) + num(inv.credit_applied_amount) + num(inv.retainer_applied_amount);
-      const balance = num(inv.total_amount) - settled;
-      if (alloc.amount > balance + 0.0001) {
-        throw new AppError(400, "Payment allocation exceeds invoice balance", "OVERPAYMENT");
-      }
-
-      const nextPaid = num(inv.paid_amount) + alloc.amount;
-      const nextTotalSettled = settled + alloc.amount;
-      const nextStatus = nextTotalSettled >= num(inv.total_amount) - 0.0001 ? "Paid" : "Partially Paid";
-
+    if (invoiceUpdates.length === 1) {
+      const only = invoiceUpdates[0]!;
       await tx
         .update(salesInvoices)
-        .set({ paidAmount: toNumeric(nextPaid, 4), status: nextStatus, updatedAt: new Date() })
-        .where(and(eq(salesInvoices.id, inv.id), eq(salesInvoices.companyId, companyId)));
+        .set({ paidAmount: toNumeric(only.nextPaid, 4), status: only.nextStatus as "Paid" | "Partially Paid", updatedAt: new Date() })
+        .where(and(eq(salesInvoices.id, only.id), eq(salesInvoices.companyId, companyId)));
+    } else if (invoiceUpdates.length > 1) {
+      const valuesSql = sql.join(
+        invoiceUpdates.map((u) => sql`(${u.id}::uuid, ${toNumeric(u.nextPaid, 4)}::numeric, ${u.nextStatus}::text)`),
+        sql`, `
+      );
+      await tx.execute(sql`
+        UPDATE sales_invoices AS si
+        SET paid_amount = v.paid_amount, status = v.status, updated_at = now()
+        FROM (VALUES ${valuesSql}) AS v(id, paid_amount, status)
+        WHERE si.id = v.id AND si.company_id = ${companyId}::uuid
+      `);
+    }
 
-      await tx.insert(receivedPaymentAllocations).values({
-        paymentId: rp.id,
-        invoiceId: inv.id,
-        amount: toNumeric(alloc.amount, 4),
-      });
-
-      allocatedTxSum = roundCurrency(allocatedTxSum + alloc.amount, 4);
-      const invFx = inv.currency.toUpperCase() === data.currency.toUpperCase() ? num(inv.fx_rate) : data.fxRate;
-      allocatedArBaseSum = roundCurrency(allocatedArBaseSum + alloc.amount * invFx, 4);
+    if (allocationRows.length > 0) {
+      await tx.insert(receivedPaymentAllocations).values(
+        allocationRows.map((a) => ({
+          paymentId: rp.id,
+          invoiceId: a.invoiceId,
+          amount: toNumeric(a.amount, 4),
+        }))
+      );
     }
 
     const unallocatedTx = Math.max(0, roundCurrency(data.amount - allocatedTxSum, 4));
@@ -183,6 +241,8 @@ export async function createReceivedPayment(
         referenceNumber: rp.paymentNumber,
         memo: `Customer payment received ${rp.paymentNumber} (with realized FX)`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "default_cash_bank", debit: cashBase, fxRate: 1 },
           { mappingKey: "accounts_receivable", credit: arCreditBase, fxRate: 1 },
@@ -205,6 +265,8 @@ export async function createReceivedPayment(
         referenceNumber: rp.paymentNumber,
         memo: `Customer payment received ${rp.paymentNumber}`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "default_cash_bank", debit: data.amount, currency: data.currency, fxRate: data.fxRate },
           { mappingKey: "accounts_receivable", credit: data.amount, currency: data.currency, fxRate: data.fxRate },
@@ -363,9 +425,6 @@ export async function createSalesReturn(
       if (!inv) throw new AppError(404, "Invoice not found", "NOT_FOUND");
     }
 
-    const returnNumber = await nextDocNumber(tx, "SRET", "SRTN-", null, companyId);
-    const creditNoteNumber = await nextDocNumber(tx, "CN", "CN-", null, companyId);
-
     let subtotal = 0;
     let taxTotal = 0;
     const computed = data.lines.map((l) => {
@@ -377,6 +436,32 @@ export async function createSalesReturn(
       taxTotal += taxAmount;
       return { ...l, taxAmount, lineTotal };
     });
+
+    const sorted = [...computed].sort((a, b) => a.productId.localeCompare(b.productId));
+    const uniqueProdIds = Array.from(new Set(sorted.map((l) => l.productId)));
+    const prodRows = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.companyId, companyId), inArray(products.id, uniqueProdIds)));
+    const prodById = new Map(prodRows.map((p) => [p.id, p]));
+    for (const line of sorted) {
+      if (!prodById.has(line.productId)) {
+        throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
+      }
+    }
+
+    const prelocked = data.restockItems
+      ? await lockBranchProductsBatch(
+          tx,
+          data.branchId,
+          sorted.map((l) => ({ productId: l.productId, fallbackCost: num(prodById.get(l.productId)!.costPrice) })),
+          companyId
+        )
+      : undefined;
+    const glMap = await getGlAccountMap(tx, companyId);
+
+    const returnNumber = await nextDocNumber(tx, "SRET", "SRTN-", null, companyId);
+    const creditNoteNumber = await nextDocNumber(tx, "CN", "CN-", null, companyId);
 
     const [ret] = await tx
       .insert(salesReturns)
@@ -400,47 +485,46 @@ export async function createSalesReturn(
       })
       .returning();
 
-    const sorted = [...computed].sort((a, b) => a.productId.localeCompare(b.productId));
     let totalRestockVal = 0;
-
-    for (const line of sorted) {
-      const [prod] = await tx
-        .select()
-        .from(products)
-        .where(and(eq(products.id, line.productId), eq(products.companyId, companyId)))
-        .limit(1);
-      if (!prod) throw new AppError(404, `Product ${line.productId} not found`, "NOT_FOUND");
-
-      let unitCostSnapshot = num(prod.costPrice);
-      if (data.restockItems) {
-        const moved = await applyBranchStockMovement(tx, {
-          companyId,
-          branchId: data.branchId,
-          productId: line.productId,
-          qtyDelta: line.quantity,
-          fallbackCost: unitCostSnapshot,
-          recomputeAvgCost: true,
-          movementType: "sales_return",
-          referenceType: "sales_return",
-          referenceId: ret.id,
-          referenceNumber: ret.returnNumber,
-          notes: `Sales return ${ret.returnNumber} restocked`,
-          actorId: actor.id,
-        });
-        unitCostSnapshot = moved.movementCost;
-        totalRestockVal += Math.abs(moved.totalValueDelta);
-      }
-
-      await tx.insert(salesReturnLines).values({
-        returnId: ret.id,
+    const lineCosts = sorted.map((l) => num(prodById.get(l.productId)!.costPrice));
+    if (data.restockItems && sorted.length > 0) {
+      const restockSpecs: StockChangeInput[] = sorted.map((line, i) => ({
+        companyId,
+        branchId: data.branchId,
         productId: line.productId,
-        quantity: toNumeric(line.quantity, 4),
-        unitPrice: toNumeric(line.unitPrice, 4),
-        unitCostSnapshot: toNumeric(unitCostSnapshot, 4),
-        taxRate: toNumeric(line.taxRate, 4),
-        taxAmount: toNumeric(line.taxAmount, 4),
-        lineTotal: toNumeric(line.lineTotal, 4),
+        qtyDelta: line.quantity,
+        fallbackCost: lineCosts[i]!,
+        recomputeAvgCost: true,
+        movementType: "sales_return",
+        referenceType: "sales_return",
+        referenceId: ret.id,
+        referenceNumber: ret.returnNumber,
+        notes: `Sales return ${ret.returnNumber} restocked`,
+        actorId: actor.id,
+      }));
+      const movedList = await applyBranchStockMovementsBatch(tx, data.branchId, restockSpecs, {
+        companyId,
+        prelocked,
       });
+      for (let i = 0; i < movedList.length; i++) {
+        lineCosts[i] = movedList[i]!.movementCost;
+        totalRestockVal += Math.abs(movedList[i]!.totalValueDelta);
+      }
+    }
+
+    if (sorted.length > 0) {
+      await tx.insert(salesReturnLines).values(
+        sorted.map((line, i) => ({
+          returnId: ret.id,
+          productId: line.productId,
+          quantity: toNumeric(line.quantity, 4),
+          unitPrice: toNumeric(line.unitPrice, 4),
+          unitCostSnapshot: toNumeric(lineCosts[i]!, 4),
+          taxRate: toNumeric(line.taxRate, 4),
+          taxAmount: toNumeric(line.taxAmount, 4),
+          lineTotal: toNumeric(line.lineTotal, 4),
+        }))
+      );
     }
 
     await postMappedJournal(tx, {
@@ -452,6 +536,8 @@ export async function createSalesReturn(
       referenceNumber: ret.creditNoteNumber,
       memo: `Sales return & credit note ${ret.creditNoteNumber}`,
       createdBy: actor.id,
+      preloadedGlMap: glMap,
+      skipBranchCheck: true,
       lines: [
         { mappingKey: "sales_revenue", debit: subtotal },
         { mappingKey: "output_vat", debit: taxTotal },
@@ -469,6 +555,8 @@ export async function createSalesReturn(
         referenceNumber: ret.returnNumber,
         memo: `Sales return restock ${ret.returnNumber}`,
         createdBy: actor.id,
+        preloadedGlMap: glMap,
+        skipBranchCheck: true,
         lines: [
           { mappingKey: "inventory_asset", debit: totalRestockVal },
           { mappingKey: "cogs", credit: totalRestockVal },
