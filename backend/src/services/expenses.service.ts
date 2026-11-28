@@ -28,6 +28,7 @@ import type { DbOrTx } from "../auth/permissions.ts";
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { assertCostCenterInCompany } from "./cost-centers.service.ts";
+import { assertNoDuplicateExpenseClaim } from "./duplicate-guard.ts";
 import { ensureAccountingDefaults, getGlAccountMap, postJournalEntry, type JournalLineSpec } from "./gl.service.ts";
 import { actorCompanyId, assertBranchInCompany, type RequestActor } from "./stock-locks.ts";
 
@@ -311,8 +312,18 @@ export async function createExpenseClaim(
     }
 
     const totalAmount = roundCurrency(subtotal + taxTotal, 4);
-    const claimNumber = await nextDocNumber(tx, "EXP", "EXP-", undefined, companyId);
     const claimDate = data.claimDate ? new Date(data.claimDate) : new Date();
+    const effectivePayeeName = data.payeeName || actor.name;
+    await assertNoDuplicateExpenseClaim(tx, {
+      companyId,
+      payeeName: effectivePayeeName,
+      submittedBy: actor.id,
+      amount: totalAmount,
+      claimDate,
+      confirmDuplicate: data.confirmDuplicate,
+    });
+
+    const claimNumber = await nextDocNumber(tx, "EXP", "EXP-", undefined, companyId);
     const initialStatus = data.submitNow !== false ? "pending_approval" : "draft";
 
     const [created] = await tx
@@ -324,7 +335,7 @@ export async function createExpenseClaim(
         branchId: data.branchId ?? null,
         submittedBy: actor.id,
         submittedByName: actor.name,
-        payeeName: data.payeeName || actor.name,
+        payeeName: effectivePayeeName,
         paymentMode: data.paymentMode,
         treasuryAccountId: data.treasuryAccountId ?? null,
         status: initialStatus,

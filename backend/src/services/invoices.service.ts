@@ -18,6 +18,7 @@ import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/he
 import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
 import { assertCustomerCreditLimit } from "./credit-limit.service.ts";
+import { assertNoDuplicateSalesInvoice } from "./duplicate-guard.ts";
 import { applyInvoiceEInvoiceMetadata } from "./einvoicing.service.ts";
 import { postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
 import { consumeTrackedStock, linkConsumedAllocations } from "./lots-serials.service.ts";
@@ -214,7 +215,6 @@ export async function createSalesInvoice(
       }
     }
 
-    const invoiceNumber = await nextDocNumber(tx, "INV", "INV-", null, companyId);
     let subtotal = 0;
     let taxTotal = 0;
     const computedLines = data.lines.map((l) => {
@@ -226,6 +226,17 @@ export async function createSalesInvoice(
       taxTotal += taxAmount;
       return { ...l, taxAmount, lineTotal };
     });
+
+    const invoiceDate = data.invoiceDate ? new Date(data.invoiceDate) : new Date();
+    await assertNoDuplicateSalesInvoice(tx, {
+      companyId,
+      customerId: data.customerId,
+      amount: subtotal + taxTotal,
+      invoiceDate,
+      confirmDuplicate: data.confirmDuplicate,
+    });
+
+    const invoiceNumber = await nextDocNumber(tx, "INV", "INV-", null, companyId);
 
     if (data.status === "Sent") {
       await assertCustomerCreditLimit(tx, data.customerId, subtotal + taxTotal, data.soId ?? null, companyId);

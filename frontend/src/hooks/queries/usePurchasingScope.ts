@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/api-client";
+import { ApiError, apiRequest } from "@/lib/api-client";
+import { extractPossibleDuplicateWarning, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
 import { useBranch } from "@/contexts/BranchContext";
 import { erpQueryKeys } from "./queryKeys";
 import { useProductsQuery } from "./useInventoryQueries";
@@ -747,8 +748,12 @@ export function usePurchasingScope(options: PurchasingScopeOptions = {}) {
       notes?: string;
       createdBy?: string;
       amount: number;
+      confirmDuplicate?: boolean;
       allocations: Array<{ billId: string; amount: number }>;
-    }): Promise<{ ok: true; payment: PaymentMade } | { ok: false; error: string }> => {
+    }): Promise<
+      | { ok: true; payment: PaymentMade }
+      | { ok: false; error: string; status?: number; code?: string; duplicateWarning?: PossibleDuplicateWarning }
+    > => {
       try {
         const res = await apiRequest<{ payment: { id: string; paymentNumber: string; createdAt: string } }>(
           "/api/payments-made",
@@ -762,6 +767,7 @@ export function usePurchasingScope(options: PurchasingScopeOptions = {}) {
               paymentMethod: input.method,
               reference: input.reference ?? "",
               notes: input.notes ?? "",
+              ...(input.confirmDuplicate ? { confirmDuplicate: true } : {}),
               allocations: input.allocations,
             },
           }
@@ -787,7 +793,14 @@ export function usePurchasingScope(options: PurchasingScopeOptions = {}) {
         };
         return { ok: true, payment: created };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : "Failed to create payment" };
+        const duplicateWarning = extractPossibleDuplicateWarning(err) ?? undefined;
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to create payment",
+          status: err instanceof ApiError ? err.status : undefined,
+          code: err instanceof ApiError ? err.code : undefined,
+          duplicateWarning,
+        };
       }
     },
     [activeBranchId, vendors, bills, refreshPurchases]

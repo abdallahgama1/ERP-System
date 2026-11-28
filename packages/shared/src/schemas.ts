@@ -278,6 +278,7 @@ export const paymentMadeSchema = z.object({
   paymentMethod: z.string().trim().min(1).max(60).optional().default("bank"),
   reference: z.string().trim().max(120).optional().default(""),
   notes: z.string().trim().max(500).optional().default(""),
+  confirmDuplicate: z.boolean().optional(),
   allocations: z
     .array(
       z.object({
@@ -359,6 +360,7 @@ export const invoiceSchema = z.object({
   currency: z.string().trim().max(10).optional().default("USD"),
   fxRate: z.number().positive().optional().default(1),
   notes: z.string().trim().max(500).optional().default(""),
+  confirmDuplicate: z.boolean().optional(),
   lines: z
     .array(
       z.object({
@@ -385,6 +387,7 @@ export const receivedPaymentSchema = z.object({
   paymentMethod: z.string().trim().min(1).max(60).optional().default("bank"),
   reference: z.string().trim().max(120).optional().default(""),
   notes: z.string().trim().max(500).optional().default(""),
+  confirmDuplicate: z.boolean().optional(),
   allocations: z
     .array(
       z.object({

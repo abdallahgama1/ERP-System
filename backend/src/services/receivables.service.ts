@@ -23,6 +23,7 @@ import {
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
+import { assertNoDuplicateReceivedPayment } from "./duplicate-guard.ts";
 import { applySalesReturnEInvoiceMetadata } from "./einvoicing.service.ts";
 import { postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
 import { buildBranchScopeCondition, groupByKey, listBranchScoped } from "./query-helpers.ts";
@@ -91,6 +92,15 @@ export async function createReceivedPayment(
       .limit(1);
     if (!cust) throw new AppError(404, "Customer not found", "NOT_FOUND");
 
+    const paymentDate = data.paymentDate ? new Date(data.paymentDate) : new Date();
+    await assertNoDuplicateReceivedPayment(tx, {
+      companyId,
+      customerId: data.customerId,
+      amount: data.amount,
+      paymentDate,
+      confirmDuplicate: data.confirmDuplicate,
+    });
+
     const paymentNumber = await nextDocNumber(tx, "RPAY", "RP-", null, companyId);
     const [rp] = await tx
       .insert(receivedPayments)
@@ -99,7 +109,7 @@ export async function createReceivedPayment(
         paymentNumber,
         customerId: data.customerId,
         branchId: data.branchId ?? null,
-        paymentDate: data.paymentDate ? new Date(data.paymentDate) : new Date(),
+        paymentDate,
         amount: toNumeric(data.amount, 4),
         currency: data.currency,
         fxRate: toNumeric(data.fxRate, 6),

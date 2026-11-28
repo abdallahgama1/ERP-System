@@ -1,6 +1,6 @@
 import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/api-client";
+import { ApiError, apiRequest } from "@/lib/api-client";
 import { useBranch } from "@/contexts/BranchContext";
 import { erpQueryKeys } from "./queryKeys";
 import {
@@ -355,7 +355,7 @@ export function useInventoryScope(options: InventoryScopeOptions = {}) {
   const addBranch = useCallback(
     async (
       data: Omit<Branch, "branchId">
-    ): Promise<{ ok: true; branch: Branch } | { ok: false; error: string }> => {
+    ): Promise<{ ok: true; branch: Branch } | { ok: false; error: string; status?: number; code?: string }> => {
       try {
         const res = await apiRequest<{ branch: ApiBranchRow }>("/api/branches", {
           method: "POST",
@@ -396,7 +396,12 @@ export function useInventoryScope(options: InventoryScopeOptions = {}) {
           },
         };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : "Failed to add branch" };
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to add branch",
+          status: err instanceof ApiError ? err.status : undefined,
+          code: err instanceof ApiError ? err.code : undefined,
+        };
       }
     },
     [refreshInventory, refreshBranches]

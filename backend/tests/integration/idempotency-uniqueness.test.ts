@@ -1062,4 +1062,140 @@ describeWithDb("Run B1: Backend Idempotency, Normalized Unique Constraints, TRN 
       })
     );
   });
+
+  it("9. detects cross-refresh POSSIBLE_DUPLICATE (409) within 5 minutes across sales invoices, received payments, vendor payments, and expense claims, with confirmDuplicate=true override", async () => {
+    const withKey = () => ({ ...adminHeaders, "idempotency-key": `dup9-${randomUUID()}` });
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const dueStr = new Date(Date.now() + 7 * 86400_000).toISOString();
+
+    // 9A. Sales Invoice
+    const invPayload = {
+      customerId,
+      branchId: hqBranchId,
+      invoiceDate: todayStr,
+      dueDate: dueStr,
+      lines: [{ productId, description: "Dup Guard Item", quantity: 2, unitPrice: 100, taxRate: 14 }],
+    };
+    const inv1 = await app.inject({ method: "POST", url: "/api/sales-invoices", headers: withKey(), payload: invPayload });
+    expect(inv1.statusCode).toBe(201);
+    const inv1Data = inv1.json().invoice as { id: string; invoiceNumber: string };
+
+    // Submitting identical invoice with a DIFFERENT Idempotency-Key (simulating page reload) -> 409 POSSIBLE_DUPLICATE
+    const invDup = await app.inject({ method: "POST", url: "/api/sales-invoices", headers: withKey(), payload: invPayload });
+    expect(invDup.statusCode).toBe(409);
+    expect(invDup.json().code).toBe("POSSIBLE_DUPLICATE");
+    expect(invDup.json().details.existingId).toBe(inv1Data.id);
+    expect(invDup.json().details.existingNumber).toBe(inv1Data.invoiceNumber);
+    expect(invDup.json().details.canOverride).toBe(true);
+    expect(invDup.json().details.messageEn).toContain(inv1Data.invoiceNumber);
+    expect(invDup.json().details.messageAr).toContain(inv1Data.invoiceNumber);
+
+    // Confirming with confirmDuplicate=true succeeds with a 2nd invoice
+    const invOverride = await app.inject({
+      method: "POST",
+      url: "/api/sales-invoices",
+      headers: withKey(),
+      payload: { ...invPayload, confirmDuplicate: true },
+    });
+    expect(invOverride.statusCode).toBe(201);
+    expect(invOverride.json().invoice.id).not.toBe(inv1Data.id);
+
+    // Voided/cancelled invoices do not trigger POSSIBLE_DUPLICATE
+    const voidInv1 = await app.inject({
+      method: "POST",
+      url: `/api/sales-invoices/${inv1Data.id}/void`,
+      headers: withKey(),
+      payload: { reason: "test void" },
+    });
+    expect(voidInv1.statusCode).toBe(200);
+    const voidInv2 = await app.inject({
+      method: "POST",
+      url: `/api/sales-invoices/${invOverride.json().invoice.id}/void`,
+      headers: withKey(),
+      payload: { reason: "test void 2" },
+    });
+    expect(voidInv2.statusCode).toBe(200);
+    const invAfterVoid = await app.inject({ method: "POST", url: "/api/sales-invoices", headers: withKey(), payload: invPayload });
+    expect(invAfterVoid.statusCode).toBe(201);
+
+    // 9B. Received Payment
+    const rpPayload = {
+      customerId,
+      branchId: hqBranchId,
+      paymentDate: todayStr,
+      amount: 150,
+      paymentMethod: "Cash",
+      allocations: [],
+    };
+    const rp1 = await app.inject({ method: "POST", url: "/api/received-payments", headers: withKey(), payload: rpPayload });
+    expect(rp1.statusCode).toBe(201);
+    const rpDup = await app.inject({ method: "POST", url: "/api/received-payments", headers: withKey(), payload: rpPayload });
+    expect(rpDup.statusCode).toBe(409);
+    expect(rpDup.json().code).toBe("POSSIBLE_DUPLICATE");
+    expect(rpDup.json().details.existingId).toBe(rp1.json().payment.id);
+    expect(rpDup.json().details.messageAr).toBeTruthy();
+    const rpOverride = await app.inject({
+      method: "POST",
+      url: "/api/received-payments",
+      headers: withKey(),
+      payload: { ...rpPayload, confirmDuplicate: true },
+    });
+    expect(rpOverride.statusCode).toBe(201);
+
+    // 9C. Vendor Payment (payments-made)
+    const vendRes = await app.inject({
+      method: "POST",
+      url: "/api/vendors",
+      headers: withKey(),
+      payload: { name: "Cairo Supplies LLC" },
+    });
+    expect(vendRes.statusCode).toBe(201);
+    const vendorId = vendRes.json().vendor.id as string;
+    const pmPayload = {
+      vendorId,
+      branchId: hqBranchId,
+      paymentDate: todayStr,
+      amount: 275,
+      paymentMethod: "bank",
+      allocations: [],
+    };
+    const pm1 = await app.inject({ method: "POST", url: "/api/payments-made", headers: withKey(), payload: pmPayload });
+    expect(pm1.statusCode).toBe(201);
+    const pmDup = await app.inject({ method: "POST", url: "/api/payments-made", headers: withKey(), payload: pmPayload });
+    expect(pmDup.statusCode).toBe(409);
+    expect(pmDup.json().code).toBe("POSSIBLE_DUPLICATE");
+    expect(pmDup.json().details.existingId).toBe(pm1.json().payment.id);
+    const pmOverride = await app.inject({
+      method: "POST",
+      url: "/api/payments-made",
+      headers: withKey(),
+      payload: { ...pmPayload, confirmDuplicate: true },
+    });
+    expect(pmOverride.statusCode).toBe(201);
+
+    // 9D. Expense Claim
+    const coaRes = await app.inject({ method: "GET", url: "/api/accounting/accounts", headers: adminHeaders });
+    const accounts = coaRes.json().accounts as Array<{ id: string; accountType: string }>;
+    const expenseAccountId = accounts.find((a) => a.accountType === "expense")!.id;
+    const expPayload = {
+      claimDate: todayStr,
+      branchId: hqBranchId,
+      paymentMode: "employee_reimbursement",
+      payeeName: "Ahmed Courier",
+      lines: [{ expenseAccountId, description: "Delivery fuel", netAmount: 95, taxRate: 0 }],
+    };
+    const exp1 = await app.inject({ method: "POST", url: "/api/expenses", headers: withKey(), payload: expPayload });
+    expect(exp1.statusCode).toBe(201);
+    const expDup = await app.inject({ method: "POST", url: "/api/expenses", headers: withKey(), payload: expPayload });
+    expect(expDup.statusCode).toBe(409);
+    expect(expDup.json().code).toBe("POSSIBLE_DUPLICATE");
+    expect(expDup.json().details.existingId).toBe(exp1.json().claim.id);
+    const expOverride = await app.inject({
+      method: "POST",
+      url: "/api/expenses",
+      headers: withKey(),
+      payload: { ...expPayload, confirmDuplicate: true },
+    });
+    expect(expOverride.statusCode).toBe(201);
+  });
 });

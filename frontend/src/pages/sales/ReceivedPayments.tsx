@@ -16,6 +16,7 @@ import { usePermissions } from "@/contexts/PermissionsContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { formatMoney } from "@/lib/money";
 import { useToast } from "@/hooks/use-toast";
+import { PossibleDuplicateDialog, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useIdempotentAction } from "@/hooks/useIdempotentSubmit";
 import type { PaymentMethod, ReceivedPayment } from "@/types";
@@ -90,7 +91,9 @@ export default function ReceivedPayments() {
     setAllocations({});
   };
 
-  const recordPaymentAction = useIdempotentAction(async () => {
+  const [duplicateWarning, setDuplicateWarning] = useState<PossibleDuplicateWarning | null>(null);
+
+  const recordPaymentAction = useIdempotentAction(async (confirmDuplicate: boolean = false) => {
     const rows = Object.entries(allocations)
       .map(([invoiceId, amt]) => ({ invoiceId, amount: amt }))
       .filter((r) => r.amount > 0);
@@ -103,12 +106,18 @@ export default function ReceivedPayments() {
       notes: notes || undefined,
       createdBy: user?.name,
       amount: received,
+      confirmDuplicate,
       allocations: rows,
     });
     if (result.ok === false) {
+      if (result.duplicateWarning) {
+        setDuplicateWarning(result.duplicateWarning);
+        return result;
+      }
       toast({ title: result.error, variant: "destructive" });
       return result;
     }
+    setDuplicateWarning(null);
     toast({ title: `${result.payment.paymentNumber} ${t("sales.receivedPayments.recorded", "recorded")}` });
     setDialogOpen(false);
     resetForm();
@@ -400,14 +409,22 @@ export default function ReceivedPayments() {
           </div>
 
           <DialogFooter>
-            <Button variant="outline" disabled={recordPaymentAction.isPending} onClick={() => setDialogOpen(false)}>
+            <Button
+              variant="outline"
+              disabled={recordPaymentAction.isPending}
+              onClick={() => {
+                recordPaymentAction.resetKey();
+                setDialogOpen(false);
+                resetForm();
+              }}
+            >
               {t("common.cancel", "Cancel")}
             </Button>
             <SubmitButton
               type="button"
               pending={recordPaymentAction.isPending}
               isSlow={recordPaymentAction.isSlow}
-              onClick={() => void recordPaymentAction.run()}
+              onClick={() => void recordPaymentAction.run(false)}
               disabled={received <= 0 || totalAllocated > received + 0.005}
             >
               {t("sales.receivedPayments.record", "Record Payment")}
@@ -415,6 +432,14 @@ export default function ReceivedPayments() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <PossibleDuplicateDialog
+        warning={duplicateWarning}
+        pending={recordPaymentAction.isPending}
+        isSlow={recordPaymentAction.isSlow}
+        onCancel={() => setDuplicateWarning(null)}
+        onConfirm={() => void recordPaymentAction.run(true)}
+      />
 
       <Dialog open={!!pendingVoid} onOpenChange={voidPaymentAction.guardOpenChange((open) => !open && setPendingVoid(null))}>
         <DialogContent className="max-w-md" locked={voidPaymentAction.isPending}>

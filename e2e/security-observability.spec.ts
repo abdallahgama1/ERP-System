@@ -87,7 +87,7 @@ test.describe.serial("R3 Security & Observability E2E (Health Split, Metrics, CS
     const browserFetchStatus = await page.evaluate(async () => {
       const res = await fetch("/api/customers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
         body: JSON.stringify({ name: "Browser Same Origin Customer" }),
       });
       return res.status;

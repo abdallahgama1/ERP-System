@@ -263,7 +263,11 @@ const Branches = () => {
                   type="button"
                   variant="outline"
                   disabled={saveBranchAction.isPending}
-                  onClick={() => setIsAddDialogOpen(false)}
+                  onClick={() => {
+                    saveBranchAction.resetKey();
+                    setIsAddDialogOpen(false);
+                    resetForm();
+                  }}
                 >
                   {t('common.cancel')}
                 </Button>

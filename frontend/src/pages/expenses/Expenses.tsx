@@ -25,6 +25,11 @@ import { formatMoney } from "@/lib/money";
 import { useAccountsQuery, useCostCentersQuery } from "@/hooks/queries/useAccountingQueries";
 import { useTreasuryAccountsQuery } from "@/hooks/queries/useTreasuryQueries";
 import { useExpenseClaimsQuery, useExpenseMutations } from "@/hooks/queries/useExpensesQueries";
+import {
+  PossibleDuplicateDialog,
+  extractPossibleDuplicateWarning,
+  type PossibleDuplicateWarning,
+} from "@/components/PossibleDuplicateDialog";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useActionLocks } from "@/hooks/useIdempotentSubmit";
 
@@ -131,7 +136,12 @@ export default function Expenses() {
     return { sub, tax, total: sub + tax };
   }, [lines]);
 
-  const handleCreateClaim = async (submitNow: boolean) => {
+  const [duplicateClaimState, setDuplicateClaimState] = useState<{
+    warning: PossibleDuplicateWarning;
+    submitNow: boolean;
+  } | null>(null);
+
+  const handleCreateClaim = async (submitNow: boolean, confirmDuplicate = false) => {
     const validLines = lines
       .map((l) => ({
         expenseAccountId: l.expenseAccountId,
@@ -160,11 +170,18 @@ export default function Expenses() {
         reference: reference.trim(),
         notes: notes.trim(),
         submitNow,
+        ...(confirmDuplicate ? { confirmDuplicate: true } : {}),
         lines: validLines,
       });
+      setDuplicateClaimState(null);
       toast.success(`Created ${res.claim.claimNumber}`);
       setCreateOpen(false);
     } catch (err) {
+      const dupWarning = extractPossibleDuplicateWarning(err);
+      if (dupWarning) {
+        setDuplicateClaimState({ warning: dupWarning, submitNow });
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "Failed to create expense claim");
     }
   };
@@ -625,6 +642,18 @@ export default function Expenses() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <PossibleDuplicateDialog
+        warning={duplicateClaimState?.warning ?? null}
+        pending={createClaim.isPending}
+        isSlow={createClaim.isSlow}
+        onCancel={() => setDuplicateClaimState(null)}
+        onConfirm={() => {
+          if (duplicateClaimState) {
+            void handleCreateClaim(duplicateClaimState.submitNow, true);
+          }
+        }}
+      />
     </div>
   );
 }

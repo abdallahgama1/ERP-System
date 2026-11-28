@@ -31,6 +31,7 @@ interface SplitTenderDialogProps {
   grandTotal: number;
   currency: string;
   isSubmitting?: boolean;
+  isSlow?: boolean;
   onConfirm: (tenders: Array<{ method: PosPaymentMethod; amount: number; tenderedAmount: number; reference: string }>) => Promise<void>;
 }
 
@@ -42,6 +43,7 @@ export function SplitTenderDialog({
   grandTotal,
   currency,
   isSubmitting = false,
+  isSlow = false,
   onConfirm,
 }: SplitTenderDialogProps) {
   const { t } = useTranslation();
@@ -263,6 +265,7 @@ export function SplitTenderDialog({
           <SubmitButton
             type="button"
             pending={isSubmitting}
+            isSlow={isSlow}
             disabled={!summary.canSubmit}
             onClick={() =>
               void onConfirm(

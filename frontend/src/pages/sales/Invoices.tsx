@@ -13,6 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ConfirmDeleteDialog } from "@/components/ConfirmDeleteDialog";
+import { PossibleDuplicateDialog, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useActionLocks, useIdempotentAction } from "@/hooks/useIdempotentSubmit";
 import { ProductSelector } from "@/components/purchases/ProductSelector";
@@ -234,7 +235,10 @@ export default function Invoices() {
 
   const rowLocks = useActionLocks();
 
-  const createInvoiceAction = useIdempotentAction(async () => {
+  const [duplicateInvoiceWarning, setDuplicateInvoiceWarning] = useState<PossibleDuplicateWarning | null>(null);
+  const [duplicatePaymentWarning, setDuplicatePaymentWarning] = useState<PossibleDuplicateWarning | null>(null);
+
+  const createInvoiceAction = useIdempotentAction(async (confirmDuplicate: boolean = false) => {
     const customer = customers.find(c => c.id === customerId);
     if (!customer) {
       toast({ title: t("invoices.selectCustomer", "Select a customer"), variant: "destructive" });
@@ -250,25 +254,36 @@ export default function Invoices() {
       dueDate,
       notes: notes || undefined,
       createdBy: user?.name,
+      confirmDuplicate,
       items: lines,
     });
     if (result.ok === false) {
+      if (result.duplicateWarning) {
+        setDuplicateInvoiceWarning(result.duplicateWarning);
+        return result;
+      }
       toast({ title: result.error, variant: "destructive" });
       return result;
     }
+    setDuplicateInvoiceWarning(null);
     toast({ title: `${result.invoice.invoiceNumber} ${t("invoices.created", "created")}` });
     setDialogOpen(false);
     resetForm();
     return { ok: true };
   });
 
-  const recordPaymentAction = useIdempotentAction(async () => {
+  const recordPaymentAction = useIdempotentAction(async (confirmDuplicate: boolean = false) => {
     if (!payFor) return;
-    const res = await recordInvoicePayment(payFor.id, Number(payAmount));
+    const res = await recordInvoicePayment(payFor.id, Number(payAmount), confirmDuplicate);
     if (res.ok === false) {
+      if (res.duplicateWarning) {
+        setDuplicatePaymentWarning(res.duplicateWarning);
+        return res;
+      }
       toast({ title: res.error, variant: "destructive" });
       return res;
     }
+    setDuplicatePaymentWarning(null);
     toast({ title: t("invoices.paymentRecorded", "Payment recorded") });
     setPayFor(null);
     return { ok: true };
@@ -647,12 +662,22 @@ export default function Invoices() {
           </div>
 
           <DialogFooter>
-            <Button variant="outline" disabled={createInvoiceAction.isPending} onClick={() => setDialogOpen(false)}>{t("common.cancel")}</Button>
+            <Button
+              variant="outline"
+              disabled={createInvoiceAction.isPending}
+              onClick={() => {
+                createInvoiceAction.resetKey();
+                setDialogOpen(false);
+                resetForm();
+              }}
+            >
+              {t("common.cancel")}
+            </Button>
             <SubmitButton
               type="button"
               pending={createInvoiceAction.isPending}
               isSlow={createInvoiceAction.isSlow}
-              onClick={() => void createInvoiceAction.run()}
+              onClick={() => void createInvoiceAction.run(false)}
             >
               {t("common.save")}
             </SubmitButton>
@@ -811,6 +836,22 @@ export default function Invoices() {
           defaultRecipient={customers.find((c) => c.id === emailTarget.customerId)?.email ?? ""}
         />
       )}
+
+      <PossibleDuplicateDialog
+        warning={duplicateInvoiceWarning}
+        pending={createInvoiceAction.isPending}
+        isSlow={createInvoiceAction.isSlow}
+        onCancel={() => setDuplicateInvoiceWarning(null)}
+        onConfirm={() => void createInvoiceAction.run(true)}
+      />
+
+      <PossibleDuplicateDialog
+        warning={duplicatePaymentWarning}
+        pending={recordPaymentAction.isPending}
+        isSlow={recordPaymentAction.isSlow}
+        onCancel={() => setDuplicatePaymentWarning(null)}
+        onConfirm={() => void recordPaymentAction.run(true)}
+      />
     </div>
   );
 }

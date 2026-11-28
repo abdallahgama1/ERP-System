@@ -26,6 +26,7 @@ import {
 import { AppError, nextDocNumber, num, toNumeric, writeAuditLog } from "../db/helpers.ts";
 import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
+import { assertNoDuplicatePaymentMade } from "./duplicate-guard.ts";
 import { postMappedJournal, reverseJournalEntriesForSource, type MappedLineSpec } from "./gl.service.ts";
 import {
   buildBranchScopeCondition,
@@ -481,6 +482,15 @@ export async function createPaymentMade(
       .limit(1);
     if (!vend) throw new AppError(404, "Vendor not found", "NOT_FOUND");
 
+    const paymentDate = data.paymentDate ? new Date(data.paymentDate) : new Date();
+    await assertNoDuplicatePaymentMade(tx, {
+      companyId,
+      vendorId: data.vendorId,
+      amount: data.amount,
+      paymentDate,
+      confirmDuplicate: data.confirmDuplicate,
+    });
+
     const paymentNumber = await nextDocNumber(tx, "PMADE", "PM-", null, companyId);
     const [pm] = await tx
       .insert(paymentsMade)
@@ -489,7 +499,7 @@ export async function createPaymentMade(
         paymentNumber,
         vendorId: data.vendorId,
         branchId: data.branchId ?? null,
-        paymentDate: data.paymentDate ? new Date(data.paymentDate) : new Date(),
+        paymentDate,
         amount: toNumeric(data.amount, 4),
         currency: data.currency,
         fxRate: toNumeric(data.fxRate, 6),

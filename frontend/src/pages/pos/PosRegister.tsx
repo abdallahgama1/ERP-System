@@ -581,7 +581,7 @@ export default function PosRegister() {
     const offlineClientTxId = checkoutAction.getIdempotencyKey();
     const nowIso = new Date().toISOString();
 
-    const payload: PosCheckoutInput = {
+    const onlinePayload: PosCheckoutInput = {
       terminalId: selectedTerminal.id,
       shiftId: activeShift.id,
       customerId: selectedCustomerId || undefined,
@@ -589,7 +589,6 @@ export default function PosRegister() {
       fxRate: 1,
       notes: "",
       offlineClientTxId,
-      offlineCreatedAt: nowIso,
       lines: cartSummary.computedLines.map((cl) => ({
         productId: cl.item.product.id,
         description: cl.item.product.name,
@@ -600,6 +599,10 @@ export default function PosRegister() {
         isTaxInclusive: cl.item.product.isTaxInclusive,
       })),
       tenders,
+    };
+    const offlinePayload: PosCheckoutInput = {
+      ...onlinePayload,
+      offlineCreatedAt: nowIso,
     };
 
     const totalChangeGiven = tenders.reduce(
@@ -652,7 +655,7 @@ export default function PosRegister() {
     try {
       if (!navigator.onLine) {
         const preview = buildLocalPreview();
-        await enqueueOfflineSale(payload, preview);
+        await enqueueOfflineSale(offlinePayload, preview);
         await refreshOutboxCount(selectedTerminal.id);
         setProducts((prev) =>
           prev.map((p) => {
@@ -675,7 +678,7 @@ export default function PosRegister() {
 
       const res = await apiRequest<{ receipt: PosReceiptPreview }>("/api/pos/checkout", {
         method: "POST",
-        body: payload,
+        body: onlinePayload,
       });
       setCart([]);
       setCartDiscountPct("");
@@ -689,7 +692,7 @@ export default function PosRegister() {
         !navigator.onLine || (err instanceof TypeError && err.message.toLowerCase().includes("fetch"));
       if (isNetworkError) {
         const preview = buildLocalPreview();
-        await enqueueOfflineSale(payload, preview);
+        await enqueueOfflineSale(offlinePayload, preview);
         await refreshOutboxCount(selectedTerminal.id);
         setCart([]);
         setCartDiscountPct("");
@@ -1127,10 +1130,11 @@ export default function PosRegister() {
       {/* Split Tender Checkout Modal */}
       <SplitTenderDialog
         open={tenderOpen}
-        onOpenChange={setTenderOpen}
+        onOpenChange={checkoutAction.guardOpenChange(setTenderOpen)}
         grandTotal={cartSummary.grandTotal}
         currency={currency}
-        isSubmitting={isCheckingOut}
+        isSubmitting={isCheckingOut || checkoutAction.isPending}
+        isSlow={checkoutAction.isSlow}
         onConfirm={handleCheckoutConfirm}
       />
 

@@ -219,6 +219,7 @@ export const createExpenseClaimSchema = z.object({
   reference: z.string().trim().max(80).optional().default(""),
   notes: z.string().trim().max(500).optional().default(""),
   submitNow: z.boolean().optional().default(true),
+  confirmDuplicate: z.boolean().optional(),
   lines: z.array(expenseClaimLineSchema).min(1, "At least one expense line is required"),
 });
 

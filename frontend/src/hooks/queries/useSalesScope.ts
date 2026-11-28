@@ -1,6 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { apiRequest } from "@/lib/api-client";
+import { ApiError, apiRequest } from "@/lib/api-client";
+import { extractPossibleDuplicateWarning, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
 import { useBranch } from "@/contexts/BranchContext";
 import { erpQueryKeys } from "./queryKeys";
 import { useProductsQuery } from "./useInventoryQueries";
@@ -55,6 +56,7 @@ export type InvoiceInput = {
   dueDate: string;
   notes?: string;
   createdBy?: string;
+  confirmDuplicate?: boolean;
   items: Array<Omit<InvoiceItem, "id" | "amount">>;
 };
 
@@ -66,6 +68,7 @@ export type ReceivedPaymentInput = {
   notes?: string;
   createdBy?: string;
   amount: number;
+  confirmDuplicate?: boolean;
   allocations: Array<{ invoiceId: string; amount: number }>;
 };
 
@@ -566,7 +569,12 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
   const nextInvoiceNo = useCallback(() => `INV-${String(invoices.length + 1).padStart(4, "0")}`, [invoices.length]);
 
   const createInvoice = useCallback(
-    async (data: InvoiceInput): Promise<{ ok: true; invoice: Invoice } | { ok: false; error: string }> => {
+    async (
+      data: InvoiceInput
+    ): Promise<
+      | { ok: true; invoice: Invoice }
+      | { ok: false; error: string; status?: number; code?: string; duplicateWarning?: PossibleDuplicateWarning }
+    > => {
       const linkedSo = data.salesOrderId ? salesOrders.find((o) => o.id === data.salesOrderId) : undefined;
       const branchId = resolveBranchId(data.branchId ?? linkedSo?.branchId);
       try {
@@ -582,6 +590,7 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
               invoiceDate: data.invoiceDate,
               dueDate: data.dueDate,
               notes: data.notes ?? "",
+              ...(data.confirmDuplicate ? { confirmDuplicate: true } : {}),
               lines: data.items.map((i) => ({
                 productId: i.productId || null,
                 description: i.product_name,
@@ -625,7 +634,14 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
           },
         };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : "Failed to create invoice" };
+        const duplicateWarning = extractPossibleDuplicateWarning(err) ?? undefined;
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to create invoice",
+          status: err instanceof ApiError ? err.status : undefined,
+          code: err instanceof ApiError ? err.code : undefined,
+          duplicateWarning,
+        };
       }
     },
     [salesOrders, resolveBranchId, refreshSales, refreshInventory]
@@ -673,7 +689,10 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
   const createReceivedPayment = useCallback(
     async (
       input: ReceivedPaymentInput
-    ): Promise<{ ok: true; payment: ReceivedPayment } | { ok: false; error: string }> => {
+    ): Promise<
+      | { ok: true; payment: ReceivedPayment }
+      | { ok: false; error: string; status?: number; code?: string; duplicateWarning?: PossibleDuplicateWarning }
+    > => {
       try {
         const res = await apiRequest<{ payment: { id: string; paymentNumber: string; createdAt: string } }>(
           "/api/received-payments",
@@ -687,6 +706,7 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
               paymentMethod: input.method,
               reference: input.reference ?? "",
               notes: input.notes ?? "",
+              ...(input.confirmDuplicate ? { confirmDuplicate: true } : {}),
               allocations: input.allocations,
             },
           }
@@ -716,14 +736,28 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
           },
         };
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : "Failed to record payment" };
+        const duplicateWarning = extractPossibleDuplicateWarning(err) ?? undefined;
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to record payment",
+          status: err instanceof ApiError ? err.status : undefined,
+          code: err instanceof ApiError ? err.code : undefined,
+          duplicateWarning,
+        };
       }
     },
     [activeBranchId, customers, invoices, refreshSales]
   );
 
   const recordInvoicePayment = useCallback(
-    async (id: string, amount: number): Promise<{ ok: true } | { ok: false; error: string }> => {
+    async (
+      id: string,
+      amount: number,
+      confirmDuplicate = false
+    ): Promise<
+      | { ok: true }
+      | { ok: false; error: string; status?: number; code?: string; duplicateWarning?: PossibleDuplicateWarning }
+    > => {
       const inv = invoices.find((i) => i.id === id);
       if (!inv) return { ok: false, error: "Invoice not found" };
       const res = await createReceivedPayment({
@@ -731,6 +765,7 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
         paymentDate: new Date().toISOString().slice(0, 10),
         method: "bank",
         amount,
+        confirmDuplicate,
         allocations: [{ invoiceId: inv.id, amount }],
       });
       return res.ok ? { ok: true } : res;
