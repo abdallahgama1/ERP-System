@@ -21,6 +21,20 @@ import {
   type AuthMetricEvent,
 } from "./observability/metrics.ts";
 import { captureBackendException } from "./observability/sentry.ts";
+import {
+  createRequestTimingState,
+  formatServerTimingHeader,
+  runWithRequestTiming,
+  summarizeRequestTiming,
+  type RequestTimingState,
+} from "./observability/timing.ts";
+import { getPerfTimingConfig } from "./config.ts";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    perfTiming?: RequestTimingState;
+  }
+}
 import { accountingRoutes } from "./routes/accounting.ts";
 import { adminRoutes } from "./routes/admin.ts";
 import { approvalRoutes } from "./routes/approvals.ts";
@@ -112,6 +126,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   app.addHook("onRequest", (req, _reply, done) => {
+    if (getPerfTimingConfig().enabled) {
+      const timing = createRequestTimingState();
+      req.perfTiming = timing;
+      requestContext.run({ reqId: req.id }, () => runWithRequestTiming(timing, () => done()));
+      return;
+    }
     requestContext.run({ reqId: req.id }, () => done());
   });
 
@@ -123,6 +143,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     const reqPath = req.url.split("?")[0] ?? "";
     if (reqPath.startsWith("/api/auth/") && !reply.getHeader("cache-control")) {
       reply.header("cache-control", "no-store");
+    }
+    if (req.perfTiming) {
+      const totalMs = performance.now() - req.perfTiming.startMs;
+      reply.header("server-timing", formatServerTimingHeader(req.perfTiming, totalMs));
     }
     return payload;
   });
@@ -146,12 +170,24 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       }
     }
 
+    const perfSummary = req.perfTiming
+      ? summarizeRequestTiming(req.perfTiming, performance.now() - req.perfTiming.startMs)
+      : null;
+
     const logFields = {
       method: req.method,
       route: normalizedRoute,
       statusCode: reply.statusCode,
       durationMs,
       userId: req.authUser?.id ?? null,
+      ...(perfSummary
+        ? {
+            dbQueryCount: perfSummary.dbQueryCount,
+            dbTimeMs: perfSummary.dbTimeMs,
+            slowQueryCount: perfSummary.slowQueryCount,
+            idempotencyTiming: perfSummary.idempotency,
+          }
+        : {}),
     };
     const isObservabilityProbe =
       path === "/health" ||

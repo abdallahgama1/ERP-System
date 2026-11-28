@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiRequest } from "@/lib/api-client";
-import { extractPossibleDuplicateWarning, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
+import { extractPossibleDuplicateWarning, type PossibleDuplicateWarning } from "@/lib/possible-duplicate";
 import { useBranch } from "@/contexts/BranchContext";
 import { erpQueryKeys } from "./queryKeys";
 import { useProductsQuery } from "./useInventoryQueries";

@@ -45,6 +45,8 @@ services:
       TRUST_PROXY: "true"
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to your PostgreSQL connection string}
+      PG_POOL_MAX: ${PG_POOL_MAX:-20}
+      PG_PREPARE: ${PG_PREPARE:-true}
       CORS_ORIGIN: ${CORS_ORIGIN:-https://${SITE_ADDRESS:?Set SITE_ADDRESS to your production domain}}
       APP_BASE_URL: ${APP_BASE_URL:-https://${SITE_ADDRESS:?Set SITE_ADDRESS to your production domain}}
       AUTH_COOKIE_SECRET: ${AUTH_COOKIE_SECRET:?Set AUTH_COOKIE_SECRET to a random string of at least 32 characters}

@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "../../drizzle/schema.ts";
-import { env } from "../config.ts";
+import { env, resolvePostgresPoolConfig } from "../config.ts";
+import { wrapPostgresClientForTiming } from "../observability/timing.ts";
 import { AppError } from "./helpers.ts";
 
 export type AppDatabase = ReturnType<typeof drizzle<typeof schema>>;
@@ -13,13 +14,14 @@ let dbInstance: AppDatabase | null = null;
 const activeTxStorage = new AsyncLocalStorage<AppDatabase>();
 
 if (env.DATABASE_URL) {
+  const poolCfg = resolvePostgresPoolConfig(env.DATABASE_URL);
   sqlClient = postgres(env.DATABASE_URL, {
-    max: 10,
-    idle_timeout: 20,
-    connect_timeout: 10,
-    prepare: !env.DATABASE_URL.includes("-pooler."),
+    max: poolCfg.max,
+    idle_timeout: poolCfg.idle_timeout,
+    connect_timeout: poolCfg.connect_timeout,
+    prepare: poolCfg.prepare,
   });
-  dbInstance = drizzle(sqlClient, { schema });
+  dbInstance = drizzle(wrapPostgresClientForTiming(sqlClient), { schema });
 }
 
 export function isDatabaseConfigured(): boolean {

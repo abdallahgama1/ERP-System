@@ -289,3 +289,18 @@ Count It Keep It ERP enforces end-to-end duplicate-submission protection across 
 - **Cross-refresh duplicate guard (`409 POSSIBLE_DUPLICATE`):** Even if a user refreshes the page or opens a new tab (generating a fresh `Idempotency-Key`), **Sales Invoices**, **Received Payments**, **Vendor Payments (`payments-made`)**, and **Expense Claims** check for an active (non-voided/non-cancelled/non-rejected) matching transaction (same company, counterparty/payee, amount within `±0.01`, and UTC calendar date) created within the last **5 minutes**. If found, the API returns `409 POSSIBLE_DUPLICATE` with the existing document number, amount, date, and EN/AR warning; the UI opens `PossibleDuplicateDialog` where the operator can cancel or explicitly override with `confirmDuplicate: true`.
 - **POS Offline Sync Compatibility:** Online POS checkouts bind `offlineClientTxId` to the action's `Idempotency-Key` with a deterministic payload. Offline sales queued in IndexedDB deduplicate both at the HTTP middleware layer (same `Idempotency-Key` → replayed) and at the per-item POS sync layer (different HTTP `Idempotency-Key`, same `offlineClientTxId` → `status: "deduplicated"`).
 - **Pre-deploy duplicate check:** `scripts/deploy.sh` runs `npm run ops:check-duplicates` before applying migrations so natural-key unique indexes never fail unexpectedly on production upgrades.
+
+---
+
+## 9. PostgreSQL Connection Pool & Prepared Statements
+
+- **`PG_POOL_MAX` (default `20`, capped at `100`):** Maximum concurrent connections opened per Node.js backend process.
+  - **Sizing against PostgreSQL `max_connections`:** Reserve at least `15–20` connections for superuser admin access, `pg_dump` backups, Drizzle migrations (`max: 1`), and background maintenance. Keep:
+    `(backend_replicas × PG_POOL_MAX) + 20 ≤ Postgres max_connections`.
+    For a single VPS running `postgres:18-alpine` (default `max_connections = 100`) with 1 backend container, `PG_POOL_MAX=20` (up to `40` under high POS concurrency) leaves ample headroom for backups and ops scripts. On managed Postgres (Neon/RDS) with PgBouncer transaction pooling, keep `PG_POOL_MAX` sized within your tier's pooled client budget.
+- **`PG_PREPARE` (`auto` | `true` | `false`, default `auto`, `true` in `docker-compose.prod.yml`):**
+  - On **direct PostgreSQL connections** (self-hosted VPS `postgres` container, RDS direct endpoint, or Neon non-pooler endpoint), `PG_PREPARE=true` enables `postgres-js` prepared statements so parameterized queries avoid the extra Parse/Describe round-trip per query.
+  - On **PgBouncer transaction-mode pooled URLs** (any URL containing `-pooler.` or `pgbouncer=true`), prepared statements are **automatically disabled (`prepare: false`)** regardless of `PG_PREPARE` to prevent `prepared statement does not exist` errors across pooled backend sessions.
+- **On-demand Performance Instrumentation (off by default):**
+  - Set `PERF_TIMING_ENABLED=true` to emit `Server-Timing` headers (`total`, `db`, `idemp*`) and structured `dbQueryCount` / `dbTimeMs` log fields per request.
+  - Set `SLOW_QUERY_THRESHOLD_MS=100` to log queries exceeding 100 ms with normalized SQL (`db.slow_query`).

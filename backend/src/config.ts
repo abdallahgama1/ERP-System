@@ -12,6 +12,11 @@ const parseIntEnv = (value: string | undefined, fallback: number): number => {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+const parseNonNegativeIntEnv = (value: string | undefined, fallback: number): number => {
+  const parsed = Number.parseInt(value ?? "", 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+};
+
 const parseRateEnv = (value: string | undefined, fallback: number): number => {
   const parsed = Number.parseFloat(value ?? "");
   return Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : fallback;
@@ -40,6 +45,47 @@ const defaultStorageLocalDir =
   nodeEnv === "production" ? "/app/uploads" : path.resolve(currentDir, "../uploads");
 const rawStorageLocalDir = (process.env.STORAGE_LOCAL_DIR ?? "").trim();
 
+const rawPgPrepare = (process.env.PG_PREPARE ?? "auto").trim().toLowerCase();
+const pgPrepareMode: "auto" | "true" | "false" =
+  rawPgPrepare === "true" || rawPgPrepare === "1"
+    ? "true"
+    : rawPgPrepare === "false" || rawPgPrepare === "0"
+      ? "false"
+      : "auto";
+
+export function isPgBouncerPooledUrl(connectionString: string): boolean {
+  return /-pooler\./i.test(connectionString) || /[?&]pgbouncer=true(?:&|$)/i.test(connectionString);
+}
+
+export function resolvePostgresPoolConfig(
+  connectionString: string,
+  opts?: { poolMax?: string | number; prepare?: string }
+): {
+  max: number;
+  idle_timeout: number;
+  connect_timeout: number;
+  prepare: boolean;
+  isPooledUrl: boolean;
+} {
+  const rawMax = opts?.poolMax !== undefined ? String(opts.poolMax) : process.env.PG_POOL_MAX;
+  const max = Math.min(100, parseIntEnv(rawMax, 20));
+  const isPooledUrl = isPgBouncerPooledUrl(connectionString);
+  const rawPrep = (opts?.prepare ?? process.env.PG_PREPARE ?? pgPrepareMode).trim().toLowerCase();
+
+  // Transaction-mode PgBouncer URLs (-pooler. / pgbouncer=true) do NOT support
+  // session-level unnamed/named prepared statements across pooled backends, so
+  // always disable `prepare` automatically for pooled URLs.
+  const prepare = isPooledUrl ? false : rawPrep !== "false" && rawPrep !== "0";
+
+  return {
+    max,
+    idle_timeout: 20,
+    connect_timeout: 10,
+    prepare,
+    isPooledUrl,
+  };
+}
+
 export const DEV_COOKIE_SECRET_PLACEHOLDER = "dev-cookie-secret-change-in-production";
 
 export const env = {
@@ -54,6 +100,8 @@ export const env = {
   TRUST_PROXY: parseBoolEnv(process.env.TRUST_PROXY, false),
   DISABLE_RATE_LIMIT: parseBoolEnv(process.env.DISABLE_RATE_LIMIT, false),
   DATABASE_URL: (process.env.DATABASE_URL ?? "").trim(),
+  PG_POOL_MAX: Math.min(100, parseIntEnv(process.env.PG_POOL_MAX, 20)),
+  PG_PREPARE: pgPrepareMode,
   SESSION_COOKIE_NAME: (process.env.SESSION_COOKIE_NAME ?? "erp_session").trim() || "erp_session",
   SESSION_TTL_DAYS: parseIntEnv(process.env.SESSION_TTL_DAYS, 30),
   AUTH_COOKIE_SECRET: (process.env.AUTH_COOKIE_SECRET ?? DEV_COOKIE_SECRET_PLACEHOLDER).trim(),
@@ -121,6 +169,8 @@ export const env = {
   IDEMPOTENCY_TTL_HOURS: parseIntEnv(process.env.IDEMPOTENCY_TTL_HOURS, 24),
   IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS: parseIntEnv(process.env.IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS, 60_000),
   IDEMPOTENCY_WAIT_TIMEOUT_MS: parseIntEnv(process.env.IDEMPOTENCY_WAIT_TIMEOUT_MS, 25_000),
+  PERF_TIMING_ENABLED: parseBoolEnv(process.env.PERF_TIMING_ENABLED ?? process.env.SERVER_TIMING_ENABLED, false),
+  SLOW_QUERY_THRESHOLD_MS: parseNonNegativeIntEnv(process.env.SLOW_QUERY_THRESHOLD_MS, 0),
   BACKUP_STATUS_FILE: (process.env.BACKUP_STATUS_FILE ?? "/var/backups/count-it-keep-it/last-backup-status.json").trim(),
   BACKUP_MAX_AGE_HOURS: parseIntEnv(process.env.BACKUP_MAX_AGE_HOURS, 26),
   BACKUP_S3_BUCKET: (process.env.BACKUP_S3_BUCKET ?? "").trim(),
@@ -182,6 +232,16 @@ export function getIdempotencyConfig(): {
       env.IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS
     ),
     waitTimeoutMs: parseIntEnv(process.env.IDEMPOTENCY_WAIT_TIMEOUT_MS, env.IDEMPOTENCY_WAIT_TIMEOUT_MS),
+  };
+}
+
+export function getPerfTimingConfig(): {
+  enabled: boolean;
+  slowQueryThresholdMs: number;
+} {
+  return {
+    enabled: parseBoolEnv(process.env.PERF_TIMING_ENABLED ?? process.env.SERVER_TIMING_ENABLED, env.PERF_TIMING_ENABLED),
+    slowQueryThresholdMs: parseNonNegativeIntEnv(process.env.SLOW_QUERY_THRESHOLD_MS, env.SLOW_QUERY_THRESHOLD_MS),
   };
 }
 

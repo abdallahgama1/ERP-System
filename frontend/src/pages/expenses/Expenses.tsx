@@ -25,11 +25,11 @@ import { formatMoney } from "@/lib/money";
 import { useAccountsQuery, useCostCentersQuery } from "@/hooks/queries/useAccountingQueries";
 import { useTreasuryAccountsQuery } from "@/hooks/queries/useTreasuryQueries";
 import { useExpenseClaimsQuery, useExpenseMutations } from "@/hooks/queries/useExpensesQueries";
+import { PossibleDuplicateDialog } from "@/components/PossibleDuplicateDialog";
 import {
-  PossibleDuplicateDialog,
   extractPossibleDuplicateWarning,
   type PossibleDuplicateWarning,
-} from "@/components/PossibleDuplicateDialog";
+} from "@/lib/possible-duplicate";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useActionLocks } from "@/hooks/useIdempotentSubmit";
 

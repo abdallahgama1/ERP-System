@@ -1,6 +1,5 @@
 import { AlertTriangle } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { ApiError } from "@/lib/api-client";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,39 +10,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { SubmitButton } from "@/components/ui/submit-button";
+import type { PossibleDuplicateWarning } from "@/lib/possible-duplicate";
 
-export interface PossibleDuplicateWarning {
-  entityType?: string;
-  existingId?: string;
-  existingNumber?: string;
-  amount?: number;
-  date?: string;
-  windowMinutes?: number;
-  message: string;
-}
-
-export function extractPossibleDuplicateWarning(err: unknown): PossibleDuplicateWarning | null {
-  if (!(err instanceof ApiError) || err.status !== 409 || err.code !== "POSSIBLE_DUPLICATE") {
-    return null;
-  }
-  const details = (err.details ?? {}) as {
-    entityType?: string;
-    existingId?: string;
-    existingNumber?: string;
-    amount?: number;
-    date?: string;
-    windowMinutes?: number;
-  };
-  return {
-    entityType: details.entityType,
-    existingId: details.existingId,
-    existingNumber: details.existingNumber,
-    amount: details.amount,
-    date: details.date,
-    windowMinutes: details.windowMinutes,
-    message: err.message,
-  };
-}
+export type { PossibleDuplicateWarning };
 
 export interface PossibleDuplicateDialogProps {
   warning: PossibleDuplicateWarning | null;
