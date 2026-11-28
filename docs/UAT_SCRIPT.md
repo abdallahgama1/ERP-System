@@ -150,6 +150,22 @@ Run this checklist on an isolated **rehearsal database** (seeded via `npm run re
 
 ---
 
+## Step 10 — Double-Click, Slow-Network & Cross-Refresh Duplicate Protection
+- **Routes:** **Branches** (`/branches`), **Sales Invoices** (`/sales/invoices`), **Received Payments** (`/sales/payments`), **POS Register** (`/pos`)
+- **Actions:**
+  1. Open Browser DevTools → **Network** → throttle to **Slow 3G** (or add a 3–4 second API delay in staging).
+  2. Open **Add Branch**, fill in a new branch name, and rapidly click **Add Branch** three times (and press `Enter` repeatedly).
+  3. While the request is still pending (>3 seconds), press `Escape` and verify the dialog remains locked and shows a spinner plus `"Still working..."` (`"لا يزال قيد التنفيذ..."` in Arabic).
+  4. Repeat the rapid double-click / `F9` + double-click test on **New Invoice**, **Record Payment**, and **POS Checkout**.
+  5. Reload **Sales Invoices** (or **Received Payments**), open the create dialog again within 5 minutes, and submit an invoice/payment with the **exact same customer, amount, and date**.
+- **Expected Result:**
+  - Submit button disables immediately on the first click and displays a spinner; after 3 seconds `"Still working..."` appears; `Escape` does not close the dialog while in flight.
+  - Only **1** network `POST` is sent (carrying a UUID `Idempotency-Key` header) and exactly **1** record is created per submission.
+  - Step 5 triggers the **Possible Duplicate Transaction** (`409 POSSIBLE_DUPLICATE`) warning dialog showing the existing document number, amount, and date in English/Arabic; cancelling keeps the form intact, and clicking **Record Anyway** sends `confirmDuplicate: true` with a fresh `Idempotency-Key` to record the intentional second document.
+- **Sign-Off:** `[ ] PASS  [ ] FAIL`
+
+---
+
 ## Final UAT Approval
 
 | Role | Name | Decision | Signature / Date |

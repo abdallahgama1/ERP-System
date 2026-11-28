@@ -174,6 +174,10 @@ TOTP secrets in `user_mfa` are encrypted with AES-256-GCM and tagged with `key_v
 | `ATTACHMENT_VIRUS_SCAN_CLAMAV_HOST` / `PORT` / `TIMEOUT_MS` / `FAIL_CLOSED` | `127.0.0.1` / `3310` / `10000` / `true` | If scan enabled | ClamAV daemon connection and fail-closed policy (`503` if unreachable) |
 | `CSV_IMPORT_MAX_ROWS` | `10000` | No | Maximum data rows accepted per CSV import file (`400 CSV_ROW_LIMIT_EXCEEDED` above limit) |
 | `CSV_IMPORT_MAX_BYTES` | `5242880` (5 MiB) | No | Maximum UTF-8 byte size accepted per CSV import payload (`413 CSV_TOO_LARGE` above limit) |
+| `IDEMPOTENCY_REQUIRED` | `true` | Recommended (`true`) | Enforces mandatory `Idempotency-Key` header on all 89 create & financial POST endpoints (`400 IDEMPOTENCY_KEY_REQUIRED` when missing) |
+| `IDEMPOTENCY_TTL_HOURS` | `24` | No | Retention window (hours) for completed `idempotency_keys` replay records before automatic expiry & housekeeping purge |
+| `IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS` | `60000` | No | Stale-lock recovery threshold (ms) for abandoned `in_progress` idempotency rows |
+| `IDEMPOTENCY_WAIT_TIMEOUT_MS` | `25000` | No | Maximum time (ms) a concurrent duplicate request waits for an in-flight leader before returning `409 IDEMPOTENCY_IN_PROGRESS` |
 
 ### Observability, Email, ETA Egypt & Backups
 
@@ -247,3 +251,41 @@ Expected: `600 deploy:deploy` on every `.env*` file and `700` on `/var/backups/c
 | **`HEALTHCHECK_PING_URL` / `SENTRY_DSN`** | Company Password Manager (Ops Vault) | On leak only | Rotate the check UUID in Healthchecks.io or DSN key in Sentry, update `.env`, and restart the affected service/timer. |
 
 For emergency leaked-key containment playbooks (including session revocation and forensic log inspection), see [INCIDENT_RUNBOOK.md §3](./INCIDENT_RUNBOOK.md).
+
+---
+
+## 8. Idempotency & Duplicate-Submission Prevention
+
+Count It Keep It ERP enforces end-to-end duplicate-submission protection across UI, HTTP transport, PostgreSQL transactions, and database natural-key constraints.
+
+### 8.1 `Idempotency-Key` Contract & Enforcement
+
+- **Header:** `Idempotency-Key: <1..128 visible ASCII chars>` (the frontend generates one UUIDv4 per user action intent via `useIdempotentAction` / `useIdempotentMutation` / `useActionLocks`).
+- **Default enforcement:** `IDEMPOTENCY_REQUIRED=true` by default in code, `.env*.example`, and Docker Compose files. Missing keys on any of the **89 required create or financial `POST` endpoints** (invoices, bills, payments, receipts, journals, POS checkout/sync/returns, transfers, adjustments, expenses, treasury, fixed assets, manufacturing, CSV commit imports, and master-data creates) return **`400 IDEMPOTENCY_KEY_REQUIRED`** with bilingual `details.messageEn` / `details.messageAr`.
+- **Exemptions:** `dryRun: true` CSV import previews, auth/MFA/session/reset-token routes (`/api/auth/*`, `/api/users/:id/reset-token`), POS PIN/terminal lock verification (`/api/pos/override/*`, `/api/pos/terminal/*`), notification read-markers (`/api/notifications/*`), and client audit-log appends (`/api/audit-logs`).
+- **Scoping:** Keys are uniquely scoped in `public.idempotency_keys` by `(company_id, user_id, method, path, key)` and serialized across concurrent requests with `pg_advisory_xact_lock`.
+
+### 8.2 Atomic Same-Transaction Commit & Replay Semantics
+
+- **Same-transaction guarantee:** For all transactional `POST` routes, the idempotency middleware wraps route execution in an outer PostgreSQL transaction (`AsyncLocalStorage` in `backend/src/db/index.ts`; nested `db.transaction()` calls automatically become `SAVEPOINT`s). The route's business writes (documents, GL journals, stock movements, audit entries) and the `UPDATE idempotency_keys SET state = 'completed', status_code = ..., response_body = ...` statement **commit atomically in the exact same PostgreSQL transaction** before any response bytes are written to the socket.
+  - If the HTTP connection drops right after commit (lost-response case), retrying with the same `Idempotency-Key` replays the exact committed HTTP status and JSON body with header `Idempotency-Replayed: true`, creating zero duplicate records.
+  - External-I/O routes (`/api/attachments`, `/api/documents/:type/:id/email`, `/api/einvoicing/submissions/*`) still enforce `Idempotency-Key` but finalize in `onSend` so database transactions are never held open across SMTP/ClamAV/S3/ETA HTTP calls.
+- **Payload mismatch:** Reusing a key with a different canonical request hash returns **`422 IDEMPOTENCY_KEY_REUSE_MISMATCH`** (EN/AR).
+- **Concurrent leader wait & stale recovery:** Followers wait up to `IDEMPOTENCY_WAIT_TIMEOUT_MS` (default `25s`) before returning `409 IDEMPOTENCY_IN_PROGRESS`. Abandoned `in_progress` rows past `locked_until` (`IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS`, default `60s`) are safely recovered.
+- **24-hour TTL:** Completed records expire after `IDEMPOTENCY_TTL_HOURS` (default `24h`) and are purged by `POST /api/admin/jobs/housekeeping`.
+
+### 8.3 What Is Never Cached & Secret Scrubbing
+
+- Responses with status **`5xx`**, **`401`**, **`403`**, **`408`**, or **`429`** are **never cached**; the `in_progress` lock is immediately released so the client can retry with the **same** `Idempotency-Key`.
+- Auth/session/MFA/reset-token/PIN routes are completely excluded from `idempotency_keys`.
+- As defense-in-depth, `scrubSecretsFromStoredResponse()` recursively strips any response property matching `SENSITIVE_RESPONSE_KEY_RE` (`password`, `token`, `resetPath`, `secret`, `totpSecret`, `recoveryCodes`, `pinHash`, API keys, etc.) before writing `response_body`.
+
+### 8.4 Frontend Retry Key Lifecycle & Cross-Refresh `409 POSSIBLE_DUPLICATE`
+
+- **Frontend retry behavior:**
+  - On `5xx`, `408`, `429`, or network abort: the submit button re-enables with form values intact and **reuses the same `Idempotency-Key`**.
+  - On `400`/`409`/`422` validation/conflict errors: the dialog stays open and editable and **rotates to a new `Idempotency-Key`** for the edited resubmission.
+  - Closing and reopening a dialog clears all pending state and resets the key.
+- **Cross-refresh duplicate guard (`409 POSSIBLE_DUPLICATE`):** Even if a user refreshes the page or opens a new tab (generating a fresh `Idempotency-Key`), **Sales Invoices**, **Received Payments**, **Vendor Payments (`payments-made`)**, and **Expense Claims** check for an active (non-voided/non-cancelled/non-rejected) matching transaction (same company, counterparty/payee, amount within `±0.01`, and UTC calendar date) created within the last **5 minutes**. If found, the API returns `409 POSSIBLE_DUPLICATE` with the existing document number, amount, date, and EN/AR warning; the UI opens `PossibleDuplicateDialog` where the operator can cancel or explicitly override with `confirmDuplicate: true`.
+- **POS Offline Sync Compatibility:** Online POS checkouts bind `offlineClientTxId` to the action's `Idempotency-Key` with a deterministic payload. Offline sales queued in IndexedDB deduplicate both at the HTTP middleware layer (same `Idempotency-Key` → replayed) and at the per-item POS sync layer (different HTTP `Idempotency-Key`, same `offlineClientTxId` → `status: "deduplicated"`).
+- **Pre-deploy duplicate check:** `scripts/deploy.sh` runs `npm run ops:check-duplicates` before applying migrations so natural-key unique indexes never fail unexpectedly on production upgrades.
