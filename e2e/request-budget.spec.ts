@@ -9,7 +9,25 @@ interface PageRequestSummary {
   apiCalls: Array<{ method: string; path: string; status: number; bytes: number }>;
 }
 
-async function measureHardReloadApiBudget(page: Page, route: string): Promise<PageRequestSummary> {
+async function measureHardReloadApiBudget(
+  page: Page,
+  route: string,
+  options: {
+    waitForReady: (p: Page) => Promise<void>;
+    expectedApiPrefix?: string;
+    warmVite?: boolean;
+  }
+): Promise<PageRequestSummary> {
+  // In Vite dev mode (used by playwright.config.ts), the very first visit to a lazy route on a
+  // cold CI runner can trigger Vite optimizeDeps re-bundling and a dev-only full-page reload.
+  // Warm Vite's module graph once, then navigate through about:blank so the measured load is a
+  // 100% genuine cold browser hard reload with an empty JS heap and empty React Query cache.
+  if (options.warmVite !== false) {
+    await page.goto(route, { waitUntil: "domcontentloaded" });
+    await options.waitForReady(page);
+    await page.goto("about:blank");
+  }
+
   const apiCalls: Array<{ method: string; path: string; status: number; bytes: number }> = [];
   let inFlight = 0;
   let lastActivityAt = Date.now();
@@ -55,10 +73,15 @@ async function measureHardReloadApiBudget(page: Page, route: string): Promise<Pa
   page.on("requestfailed", onFailed);
 
   try {
-    await page.goto(route, { waitUntil: "domcontentloaded" });
+    await page.goto(route, { waitUntil: "load" });
+    await options.waitForReady(page);
+    lastActivityAt = Date.now();
     const start = Date.now();
-    while (Date.now() - start < 10_000) {
-      if (inFlight === 0 && Date.now() - lastActivityAt >= 750) {
+    while (Date.now() - start < 12_000) {
+      const hasExpected =
+        !options.expectedApiPrefix ||
+        apiCalls.some((c) => c.path.startsWith(options.expectedApiPrefix!));
+      if (hasExpected && inFlight === 0 && Date.now() - lastActivityAt >= 750) {
         break;
       }
       await page.waitForTimeout(100);
@@ -87,7 +110,12 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     const pageErrors = attachPageErrorTracker(page);
 
     // 1. Cold /login budget (unauthenticated)
-    const loginStats = await measureHardReloadApiBudget(page, "/login");
+    const loginStats = await measureHardReloadApiBudget(page, "/login", {
+      expectedApiPrefix: "/api/auth/me",
+      waitForReady: async (p) => {
+        await expect(p.locator("#email")).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(loginStats.apiCount, `/login API calls: ${JSON.stringify(loginStats.apiCalls)}`).toBeLessThanOrEqual(1);
     expect(loginStats.apiBytes).toBeLessThan(5 * 1024);
 
@@ -201,7 +229,13 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
 
     // 3. Hard-reload budgets for every primary route
     // /sales/invoices: STRICT target <= 5 API requests and < 100 KB, zero duplicate unpaginated fetches
-    const invoicesBudget = await measureHardReloadApiBudget(page, "/sales/invoices");
+    const invoicesBudget = await measureHardReloadApiBudget(page, "/sales/invoices", {
+      expectedApiPrefix: "/api/sales-invoices",
+      waitForReady: async (p) => {
+        await expect(p.getByRole("heading", { level: 1, name: /Invoices/i })).toBeVisible({ timeout: 20_000 });
+        await expect(p.getByText("Budget Customer 1").first()).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       invoicesBudget.apiCount,
       `/sales/invoices exceeded budget (<= 5): ${JSON.stringify(invoicesBudget.apiCalls)}`
@@ -216,7 +250,13 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     expect(invoicesBudget.apiCalls.some((c) => c.path.startsWith("/api/sales-orders"))).toBe(false);
 
     // /products: <= 5 API requests, single paginated /api/products call
-    const productsBudget = await measureHardReloadApiBudget(page, "/products");
+    const productsBudget = await measureHardReloadApiBudget(page, "/products", {
+      expectedApiPrefix: "/api/products",
+      waitForReady: async (p) => {
+        await expect(p.getByRole("heading", { level: 1, name: /Products/i })).toBeVisible({ timeout: 20_000 });
+        await expect(p.getByText("Budget Product 1").first()).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       productsBudget.apiCount,
       `/products exceeded budget (<= 5): ${JSON.stringify(productsBudget.apiCalls)}`
@@ -225,7 +265,13 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     expect(productsBudget.apiCalls.filter((c) => c.path.startsWith("/api/products"))).toHaveLength(1);
 
     // /purchases/vendors: <= 5 API requests, zero /api/vendor-bills full fetch
-    const vendorsBudget = await measureHardReloadApiBudget(page, "/purchases/vendors");
+    const vendorsBudget = await measureHardReloadApiBudget(page, "/purchases/vendors", {
+      expectedApiPrefix: "/api/vendors",
+      waitForReady: async (p) => {
+        await expect(p.getByRole("heading", { level: 1, name: /Vendors/i })).toBeVisible({ timeout: 20_000 });
+        await expect(p.getByText("Budget Vendor 1").first()).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       vendorsBudget.apiCount,
       `/purchases/vendors exceeded budget (<= 5): ${JSON.stringify(vendorsBudget.apiCalls)}`
@@ -235,7 +281,13 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     expect(vendorsBudget.apiCalls.some((c) => c.path.startsWith("/api/vendor-bills"))).toBe(false);
 
     // /accounting/journal-entries: <= 6 API requests (shell 4 + journals page + accounts; cost centers/currencies lazy)
-    const journalsBudget = await measureHardReloadApiBudget(page, "/accounting/journal-entries");
+    const journalsBudget = await measureHardReloadApiBudget(page, "/accounting/journal-entries", {
+      expectedApiPrefix: "/api/accounting/journal-entries",
+      waitForReady: async (p) => {
+        await expect(p.getByRole("heading", { level: 1, name: /Journal Entries/i })).toBeVisible({ timeout: 20_000 });
+        await expect(p.locator("table tbody tr").first()).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       journalsBudget.apiCount,
       `/accounting/journal-entries exceeded budget (<= 6): ${JSON.stringify(journalsBudget.apiCalls)}`
@@ -244,7 +296,12 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     expect(journalsBudget.apiCalls.some((c) => c.path.startsWith("/api/currencies"))).toBe(false);
 
     // /expenses: <= 5 API requests (accounts/cost-centers/treasury lazy until dialog opens)
-    const expensesBudget = await measureHardReloadApiBudget(page, "/expenses");
+    const expensesBudget = await measureHardReloadApiBudget(page, "/expenses", {
+      expectedApiPrefix: "/api/expenses",
+      waitForReady: async (p) => {
+        await expect(p.getByRole("heading", { level: 1, name: /Expenses/i })).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       expensesBudget.apiCount,
       `/expenses exceeded budget (<= 5): ${JSON.stringify(expensesBudget.apiCalls)}`
@@ -252,7 +309,12 @@ test.describe("Frontend Request-Budget Guardrails (Run P3)", () => {
     expect(expensesBudget.apiBytes).toBeLessThan(80 * 1024);
 
     // /pos: <= 8 API requests (no redundant /api/pos/shifts/active on initial load)
-    const posBudget = await measureHardReloadApiBudget(page, "/pos");
+    const posBudget = await measureHardReloadApiBudget(page, "/pos", {
+      expectedApiPrefix: "/api/pos/catalog",
+      waitForReady: async (p) => {
+        await expect(p.getByText("Budget Product 1").first()).toBeVisible({ timeout: 20_000 });
+      },
+    });
     expect(
       posBudget.apiCount,
       `/pos exceeded budget (<= 8): ${JSON.stringify(posBudget.apiCalls)}`
