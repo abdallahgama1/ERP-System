@@ -603,4 +603,138 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (E
 
     expect(pageErrors).toEqual([]);
   });
+
+  test("immediate un-held resubmit right as button re-enables after 409 and 400 rotates key atomically with zero 422", async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    await resetTestDatabase();
+    const pageErrors = attachPageErrorTracker(page);
+
+    await signupFirstAdmin(page, {
+      name: "Immediate Rotate Admin",
+      email: "immediate-rotate-e2e@test.local",
+      password: "Password123!",
+    });
+
+    // Seed an existing branch so we can trigger a real server 409 (duplicate branch name)
+    const seedRes = await apiRequest(page, "POST", "/api/branches", {
+      name: "Existing Fast Branch",
+      location: "Main St",
+      phone: "+201001119999",
+      branchType: "retail",
+    });
+    expect(seedRes.status()).toBe(201);
+
+    await page.goto("/branches");
+    const branchDialog = page.getByRole("dialog");
+    const brSubmit = branchDialog.locator('button[type="submit"]');
+
+    // Case A: Real un-held 409 -> as soon as button is enabled (no wait/hold), edit name and submit immediately -> 201 (no 422)
+    const keys409: string[] = [];
+    const statuses409: number[] = [];
+    const onReq409 = (req: import("@playwright/test").Request) => {
+      if (req.method() === "POST" && req.url().includes("/api/branches")) {
+        keys409.push(req.headers()["idempotency-key"] ?? "");
+      }
+    };
+    const onRes409 = (res: import("@playwright/test").Response) => {
+      if (res.request().method() === "POST" && res.url().includes("/api/branches")) {
+        statuses409.push(res.status());
+      }
+    };
+    page.on("request", onReq409);
+    page.on("response", onRes409);
+
+    await page.getByRole("button", { name: /Add Branch/i }).click();
+    await expect(branchDialog).toBeVisible();
+    await branchDialog.locator("#branch_name").fill("Existing Fast Branch");
+    await branchDialog.locator("#branch_location").fill("Fast Rd");
+    await branchDialog.locator("#contact_number").fill("+201002223333");
+
+    const firstResPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/branches") && res.request().method() === "POST"
+    );
+    await brSubmit.click();
+    const firstRes = await firstResPromise;
+    expect(firstRes.status()).toBe(409);
+
+    // Immediately edit & submit as soon as button is enabled — zero extra waiting or route holds!
+    await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
+    await branchDialog.locator("#branch_name").fill("Unique Fast Branch 409");
+    const secondResPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/branches") && res.request().method() === "POST"
+    );
+    await brSubmit.click();
+    const secondRes = await secondResPromise;
+    expect(secondRes.status()).toBe(201);
+    await expect(branchDialog).toBeHidden({ timeout: 10_000 });
+
+    page.off("request", onReq409);
+    page.off("response", onRes409);
+
+    expect(statuses409).toEqual([409, 201]);
+    expect(keys409).toHaveLength(2);
+    expect(keys409[0]).toMatch(UUID_RE);
+    expect(keys409[1]).toMatch(UUID_RE);
+    expect(keys409[1]).not.toBe(keys409[0]);
+
+    // Case B: Un-held 400 -> immediately edit & submit as soon as button is enabled -> 201 (no 422)
+    let first400Intercepted = false;
+    const keys400: string[] = [];
+    const statuses400: number[] = [];
+    const routeHandler = async (route: Route) => {
+      const req = route.request();
+      if (req.method() !== "POST") {
+        await route.continue();
+        return;
+      }
+      keys400.push(req.headers()["idempotency-key"] ?? "");
+      if (!first400Intercepted) {
+        first400Intercepted = true;
+        statuses400.push(400);
+        await route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({ message: "Simulated validation error", code: "VALIDATION_ERROR" }),
+        });
+        return;
+      }
+      const upstream = await route.fetch();
+      statuses400.push(upstream.status());
+      await route.fulfill({ response: upstream });
+    };
+    await page.route("**/api/branches", routeHandler);
+
+    await page.getByRole("button", { name: /Add Branch/i }).click();
+    await expect(branchDialog).toBeVisible();
+    await branchDialog.locator("#branch_name").fill("Branch Before 400");
+    await branchDialog.locator("#branch_location").fill("Street 400");
+    await branchDialog.locator("#contact_number").fill("+201003334444");
+
+    const res400Promise = page.waitForResponse(
+      (res) => res.url().includes("/api/branches") && res.request().method() === "POST"
+    );
+    await brSubmit.click();
+    expect((await res400Promise).status()).toBe(400);
+
+    // Immediately edit & submit as soon as button is enabled — zero extra delay!
+    await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
+    await branchDialog.locator("#branch_name").fill("Branch After 400");
+    const res201Promise = page.waitForResponse(
+      (res) => res.url().includes("/api/branches") && res.request().method() === "POST"
+    );
+    await brSubmit.click();
+    expect((await res201Promise).status()).toBe(201);
+    await expect(branchDialog).toBeHidden({ timeout: 10_000 });
+    await page.unroute("**/api/branches", routeHandler);
+
+    expect(statuses400).toEqual([400, 201]);
+    expect(keys400).toHaveLength(2);
+    expect(keys400[0]).toMatch(UUID_RE);
+    expect(keys400[1]).toMatch(UUID_RE);
+    expect(keys400[1]).not.toBe(keys400[0]);
+
+    expect(pageErrors).toEqual([]);
+  });
 });

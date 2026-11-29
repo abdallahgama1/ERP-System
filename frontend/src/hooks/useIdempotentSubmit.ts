@@ -23,26 +23,64 @@ export interface IdempotentActionResult<TArgs extends unknown[], TResult> {
   isPending: boolean;
   /** True once the action has been pending for >= slowThresholdMs (default 3s). */
   isSlow: boolean;
+  /**
+   * Current idempotency key bound to this rendered state.
+   * Atomically rotated in the same state update as `isPending: false` after success or deterministic 4xx errors,
+   * so there is never a render where the submit button is enabled with a stale cached key.
+   */
+  idempotencyKey: string;
   /** Current idempotency key for the active user intent (reused on retry, rotated after success or reset). */
   getIdempotencyKey: () => string;
-  /** Rotate/clear the idempotency key (call when closing/resetting a form dialog). */
+  /** Rotate the idempotency key (call when closing/resetting a form dialog). */
   resetKey: () => void;
   /** Wraps a dialog `setOpen` callback so closing is ignored while pending. */
   guardOpenChange: (onOpenChange: (open: boolean) => void) => (open: boolean) => void;
 }
 
+/**
+ * Matches server-side `isCacheableIdempotencyStatus()` in `backend/src/middleware/idempotency.ts`:
+ * - Server CACHES 2xx/3xx and deterministic 4xx (400, 404, 409 domain conflict, 422, etc.), so reusing
+ *   the same key with an edited payload returns 422 IDEMPOTENCY_KEY_REUSE_MISMATCH -> MUST rotate.
+ * - Server DOES NOT CACHE 5xx, 401, 403, 408, 429, 409 IDEMPOTENCY_IN_PROGRESS, or network aborts ->
+ *   KEEP the same key so retrying safely deduplicates.
+ */
 function shouldRotateKeyOnError(err: unknown): boolean {
   if (err instanceof ApiError) {
-    // Keep the SAME key on 5xx, 408 Request Timeout, 429 Too Many Requests, or 409 IDEMPOTENCY_IN_PROGRESS
-    // so retrying the exact same action safely deduplicates.
-    if (err.status >= 500 || err.status === 408 || err.status === 429) return false;
+    if (err.status >= 500 || err.status === 401 || err.status === 403 || err.status === 408 || err.status === 429) {
+      return false;
+    }
     if (err.code === "IDEMPOTENCY_IN_PROGRESS") return false;
-    // On 4xx validation / domain conflict (e.g. 400, 409 duplicate, 422), the user may edit fields
-    // and resubmit a modified payload, so rotate to avoid 422 IDEMPOTENCY_KEY_REUSE_MISMATCH.
-    return true;
+    return err.status >= 400 && err.status < 500;
   }
-  // Network/abort/fetch error: KEEP the same key so retrying sends the identical Idempotency-Key!
   return false;
+}
+
+function shouldRotateKeyOnResult(result: unknown): boolean {
+  const maybeResult = result as { ok?: boolean; status?: number; code?: string } | null | undefined;
+  if (maybeResult && typeof maybeResult === "object" && maybeResult.ok === false) {
+    const status = maybeResult.status;
+    if (
+      typeof status === "number" &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 401 &&
+      status !== 403 &&
+      status !== 408 &&
+      status !== 429 &&
+      maybeResult.code !== "IDEMPOTENCY_IN_PROGRESS"
+    ) {
+      return true;
+    }
+    return false;
+  }
+  // Succeeded -> rotate key for the next distinct user action
+  return true;
+}
+
+interface AtomicActionState {
+  isPending: boolean;
+  isSlow: boolean;
+  idempotencyKey: string;
 }
 
 /**
@@ -52,7 +90,8 @@ function shouldRotateKeyOnError(err: unknown): boolean {
  * 1. Synchronous `useRef` lock blocks same-tick double-clicks and repeated Enter/F9 presses.
  * 2. Generates ONE UUID `Idempotency-Key` per user action intent, propagates it automatically to
  *    `apiRequest` via `runWithIdempotencyKey`, reuses it on retry after transient/5xx failures,
- *    and rotates it after success or reset.
+ *    and rotates it atomically in the exact same React state update as `isPending: false` after
+ *    success or deterministic 4xx errors (zero render window with button enabled + old key).
  * 3. Exposes `isPending` immediately and `isSlow` after 3 seconds for "Still working..." UX.
  */
 export function useIdempotentAction<TArgs extends unknown[], TResult = unknown>(
@@ -61,14 +100,21 @@ export function useIdempotentAction<TArgs extends unknown[], TResult = unknown>(
 ): IdempotentActionResult<TArgs, TResult> {
   const slowThresholdMs = options.slowThresholdMs ?? DEFAULT_SLOW_THRESHOLD_MS;
   const inFlightRef = useRef(false);
-  const keyRef = useRef<string | null>(null);
+  const initialKeyRef = useRef<string | null>(null);
+  if (!initialKeyRef.current) {
+    initialKeyRef.current = generateIdempotencyKey();
+  }
+  const keyRef = useRef<string>(initialKeyRef.current);
   const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const actionRef = useRef(actionFn);
   actionRef.current = actionFn;
 
-  const [isPending, setIsPending] = useState(false);
-  const [isSlow, setIsSlow] = useState(false);
+  const [state, setState] = useState<AtomicActionState>(() => ({
+    isPending: false,
+    isSlow: false,
+    idempotencyKey: keyRef.current,
+  }));
 
   useEffect(() => {
     mountedRef.current = true;
@@ -81,15 +127,14 @@ export function useIdempotentAction<TArgs extends unknown[], TResult = unknown>(
     };
   }, []);
 
-  const getIdempotencyKey = useCallback(() => {
-    if (!keyRef.current) {
-      keyRef.current = generateIdempotencyKey();
-    }
-    return keyRef.current;
-  }, []);
+  const getIdempotencyKey = useCallback(() => keyRef.current, []);
 
   const resetKey = useCallback(() => {
-    keyRef.current = null;
+    const freshKey = generateIdempotencyKey();
+    keyRef.current = freshKey;
+    if (mountedRef.current) {
+      setState((prev) => ({ ...prev, idempotencyKey: freshKey }));
+    }
   }, []);
 
   const run = useCallback(
@@ -98,50 +143,44 @@ export function useIdempotentAction<TArgs extends unknown[], TResult = unknown>(
         return undefined;
       }
       inFlightRef.current = true;
-      setIsPending(true);
-      setIsSlow(false);
+      const key = keyRef.current;
+      setState({ isPending: true, isSlow: false, idempotencyKey: key });
 
       if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
       slowTimerRef.current = setTimeout(() => {
         if (mountedRef.current && inFlightRef.current) {
-          setIsSlow(true);
+          setState((prev) => (prev.isPending ? { ...prev, isSlow: true } : prev));
         }
       }, slowThresholdMs);
 
-      const key = getIdempotencyKey();
+      let shouldRotate = false;
       try {
         const result = await runWithIdempotencyKey(key, () => actionRef.current(...args));
-        // Support scope helpers that return `{ ok: false, error }` without throwing:
-        const maybeResult = result as { ok?: boolean; status?: number; code?: string } | null | undefined;
-        if (maybeResult && typeof maybeResult === "object" && maybeResult.ok === false) {
-          // If it failed with a 4xx domain/validation error, rotate key so modified retries succeed.
-          // If it was a 5xx/network failure, keep the key so exact retries deduplicate.
-          if (typeof maybeResult.status === "number" && maybeResult.status >= 400 && maybeResult.status < 500 && maybeResult.status !== 408 && maybeResult.status !== 429) {
-            keyRef.current = null;
-          }
-        } else {
-          // Succeeded -> rotate key for the next distinct user action
-          keyRef.current = null;
-        }
+        shouldRotate = shouldRotateKeyOnResult(result);
         return result;
       } catch (err) {
-        if (shouldRotateKeyOnError(err)) {
-          keyRef.current = null;
-        }
+        shouldRotate = shouldRotateKeyOnError(err);
         throw err;
       } finally {
         if (slowTimerRef.current) {
           clearTimeout(slowTimerRef.current);
           slowTimerRef.current = null;
         }
+        const nextKey = shouldRotate ? generateIdempotencyKey() : key;
+        keyRef.current = nextKey;
         inFlightRef.current = false;
         if (mountedRef.current) {
-          setIsPending(false);
-          setIsSlow(false);
+          // Single atomic state update: `isPending: false` (button enabled) and rotated `idempotencyKey`
+          // ALWAYS land in the exact same React render.
+          setState({
+            isPending: false,
+            isSlow: false,
+            idempotencyKey: nextKey,
+          });
         }
       }
     },
-    [getIdempotencyKey, slowThresholdMs]
+    [slowThresholdMs]
   );
 
   const handleSubmit = useCallback(
@@ -164,18 +203,19 @@ export function useIdempotentAction<TArgs extends unknown[], TResult = unknown>(
           return;
         }
         if (!open) {
-          keyRef.current = null;
+          resetKey();
         }
         onOpenChange(open);
       },
-    []
+    [resetKey]
   );
 
   return {
     run,
     handleSubmit,
-    isPending,
-    isSlow,
+    isPending: state.isPending,
+    isSlow: state.isSlow,
+    idempotencyKey: state.idempotencyKey,
     getIdempotencyKey,
     resetKey,
     guardOpenChange,
@@ -192,8 +232,15 @@ export function useActionLocks(slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS) {
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const mountedRef = useRef(true);
 
-  const [pendingKeys, setPendingKeys] = useState<Record<string, boolean>>({});
-  const [slowKeys, setSlowKeys] = useState<Record<string, boolean>>({});
+  const [lockState, setLockState] = useState<{
+    pendingKeys: Record<string, boolean>;
+    slowKeys: Record<string, boolean>;
+    idempotencyKeys: Record<string, string>;
+  }>({
+    pendingKeys: {},
+    slowKeys: {},
+    idempotencyKeys: {},
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -211,7 +258,6 @@ export function useActionLocks(slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS) {
         return undefined;
       }
       activeSetRef.current.add(lockId);
-      setPendingKeys((prev) => ({ ...prev, [lockId]: true }));
 
       let key = keysMapRef.current.get(lockId);
       if (!key) {
@@ -219,28 +265,30 @@ export function useActionLocks(slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS) {
         keysMapRef.current.set(lockId, key);
       }
 
+      setLockState((prev) => ({
+        pendingKeys: { ...prev.pendingKeys, [lockId]: true },
+        slowKeys: prev.slowKeys,
+        idempotencyKeys: { ...prev.idempotencyKeys, [lockId]: key! },
+      }));
+
       const timer = setTimeout(() => {
         if (mountedRef.current && activeSetRef.current.has(lockId)) {
-          setSlowKeys((prev) => ({ ...prev, [lockId]: true }));
+          setLockState((prev) =>
+            prev.pendingKeys[lockId]
+              ? { ...prev, slowKeys: { ...prev.slowKeys, [lockId]: true } }
+              : prev
+          );
         }
       }, slowThresholdMs);
       timersRef.current.set(lockId, timer);
 
+      let shouldRotate = false;
       try {
         const result = await runWithIdempotencyKey(key, () => fn(key));
-        const maybeResult = result as { ok?: boolean; status?: number } | null | undefined;
-        if (maybeResult && typeof maybeResult === "object" && maybeResult.ok === false) {
-          if (typeof maybeResult.status === "number" && maybeResult.status >= 400 && maybeResult.status < 500) {
-            keysMapRef.current.delete(lockId);
-          }
-        } else {
-          keysMapRef.current.delete(lockId);
-        }
+        shouldRotate = shouldRotateKeyOnResult(result);
         return result;
       } catch (err) {
-        if (shouldRotateKeyOnError(err)) {
-          keysMapRef.current.delete(lockId);
-        }
+        shouldRotate = shouldRotateKeyOnError(err);
         throw err;
       } finally {
         const activeTimer = timersRef.current.get(lockId);
@@ -248,19 +296,20 @@ export function useActionLocks(slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS) {
           clearTimeout(activeTimer);
           timersRef.current.delete(lockId);
         }
+        const nextKey = shouldRotate ? generateIdempotencyKey() : key;
+        keysMapRef.current.set(lockId, nextKey);
         activeSetRef.current.delete(lockId);
         if (mountedRef.current) {
-          setPendingKeys((prev) => {
-            if (!prev[lockId]) return prev;
-            const next = { ...prev };
-            delete next[lockId];
-            return next;
-          });
-          setSlowKeys((prev) => {
-            if (!prev[lockId]) return prev;
-            const next = { ...prev };
-            delete next[lockId];
-            return next;
+          setLockState((prev) => {
+            const nextPending = { ...prev.pendingKeys };
+            delete nextPending[lockId];
+            const nextSlow = { ...prev.slowKeys };
+            delete nextSlow[lockId];
+            return {
+              pendingKeys: nextPending,
+              slowKeys: nextSlow,
+              idempotencyKeys: { ...prev.idempotencyKeys, [lockId]: nextKey },
+            };
           });
         }
       }
@@ -268,27 +317,34 @@ export function useActionLocks(slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS) {
     [slowThresholdMs]
   );
 
-  const isPending = useCallback((lockId?: string) => {
-    if (!lockId) return Object.keys(pendingKeys).length > 0;
-    return Boolean(pendingKeys[lockId]);
-  }, [pendingKeys]);
+  const isPending = useCallback(
+    (lockId?: string) => {
+      if (!lockId) return Object.keys(lockState.pendingKeys).length > 0;
+      return Boolean(lockState.pendingKeys[lockId]);
+    },
+    [lockState.pendingKeys]
+  );
 
-  const isSlow = useCallback((lockId?: string) => {
-    if (!lockId) return Object.keys(slowKeys).length > 0;
-    return Boolean(slowKeys[lockId]);
-  }, [slowKeys]);
+  const isSlow = useCallback(
+    (lockId?: string) => {
+      if (!lockId) return Object.keys(lockState.slowKeys).length > 0;
+      return Boolean(lockState.slowKeys[lockId]);
+    },
+    [lockState.slowKeys]
+  );
 
   return {
     runLocked,
     isPending,
     isSlow,
-    hasAnyPending: Object.keys(pendingKeys).length > 0,
+    hasAnyPending: Object.keys(lockState.pendingKeys).length > 0,
   };
 }
 
 /**
  * TanStack Query `useMutation` wrapper adding synchronous double-submit protection,
  * intent-scoped `Idempotency-Key` propagation on BOTH `mutate` and `mutateAsync`,
+ * atomic key rotation on the same render that re-enables the button after 4xx/success,
  * and 3-second slow-network feedback.
  */
 export function useIdempotentMutation<TData = unknown, TError = Error, TVariables = void, TContext = unknown>(
@@ -297,17 +353,28 @@ export function useIdempotentMutation<TData = unknown, TError = Error, TVariable
   isPending: boolean;
   run: (variables: TVariables) => Promise<TData | undefined>;
   isSlow: boolean;
+  idempotencyKey: string;
+  getIdempotencyKey: () => string;
   resetKey: () => void;
   guardOpenChange: (onOpenChange: (open: boolean) => void) => (open: boolean) => void;
 } {
   const { slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS, mutationFn, ...restOptions } = options;
   const inFlightRef = useRef(false);
   const inFlightPromiseRef = useRef<Promise<TData> | null>(null);
-  const keyRef = useRef<string | null>(null);
+  const initialKeyRef = useRef<string | null>(null);
+  if (!initialKeyRef.current) {
+    initialKeyRef.current = generateIdempotencyKey();
+  }
+  const keyRef = useRef<string>(initialKeyRef.current);
+  const nextKeyAfterFlightRef = useRef<string>(initialKeyRef.current);
   const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
-  const [isLockedPending, setIsLockedPending] = useState(false);
-  const [isSlow, setIsSlow] = useState(false);
+
+  const [state, setState] = useState<AtomicActionState>(() => ({
+    isPending: false,
+    isSlow: false,
+    idempotencyKey: keyRef.current,
+  }));
 
   useEffect(() => {
     mountedRef.current = true;
@@ -320,29 +387,32 @@ export function useIdempotentMutation<TData = unknown, TError = Error, TVariable
     };
   }, []);
 
-  const getKey = useCallback(() => {
-    if (!keyRef.current) {
-      keyRef.current = generateIdempotencyKey();
-    }
-    return keyRef.current;
-  }, []);
+  const getIdempotencyKey = useCallback(() => keyRef.current, []);
 
   const resetKey = useCallback(() => {
-    keyRef.current = null;
+    const freshKey = generateIdempotencyKey();
+    keyRef.current = freshKey;
+    nextKeyAfterFlightRef.current = freshKey;
+    if (mountedRef.current) {
+      setState((prev) => ({ ...prev, idempotencyKey: freshKey }));
+    }
   }, []);
 
   const wrappedMutationFn = mutationFn
     ? async (variables: TVariables): Promise<TData> => {
-        const key = getKey();
+        const key = keyRef.current;
+        let shouldRotate = false;
         try {
           const result = await runWithIdempotencyKey(key, () => mutationFn(variables));
-          keyRef.current = null;
+          shouldRotate = shouldRotateKeyOnResult(result);
           return result;
         } catch (err) {
-          if (shouldRotateKeyOnError(err)) {
-            keyRef.current = null;
-          }
+          shouldRotate = shouldRotateKeyOnError(err);
           throw err;
+        } finally {
+          const nextKey = shouldRotate ? generateIdempotencyKey() : key;
+          keyRef.current = nextKey;
+          nextKeyAfterFlightRef.current = nextKey;
         }
       }
     : undefined;
@@ -354,12 +424,13 @@ export function useIdempotentMutation<TData = unknown, TError = Error, TVariable
 
   const startPendingWindow = useCallback(() => {
     inFlightRef.current = true;
-    setIsLockedPending(true);
-    setIsSlow(false);
+    const key = keyRef.current;
+    nextKeyAfterFlightRef.current = key;
+    setState({ isPending: true, isSlow: false, idempotencyKey: key });
     if (slowTimerRef.current) clearTimeout(slowTimerRef.current);
     slowTimerRef.current = setTimeout(() => {
       if (mountedRef.current && inFlightRef.current) {
-        setIsSlow(true);
+        setState((prev) => (prev.isPending ? { ...prev, isSlow: true } : prev));
       }
     }, slowThresholdMs);
   }, [slowThresholdMs]);
@@ -369,11 +440,19 @@ export function useIdempotentMutation<TData = unknown, TError = Error, TVariable
       clearTimeout(slowTimerRef.current);
       slowTimerRef.current = null;
     }
+    const nextKey = nextKeyAfterFlightRef.current;
+    keyRef.current = nextKey;
     inFlightRef.current = false;
     inFlightPromiseRef.current = null;
     if (mountedRef.current) {
-      setIsLockedPending(false);
-      setIsSlow(false);
+      // Single atomic update: `isPending: false` and rotated `idempotencyKey` commit together.
+      // Because `isPending` returned by this hook is `mutation.isPending || state.isPending`,
+      // the button remains disabled until BOTH TanStack Query AND this atomic update settle.
+      setState({
+        isPending: false,
+        isSlow: false,
+        idempotencyKey: nextKey,
+      });
     }
   }, []);
 
@@ -418,18 +497,20 @@ export function useIdempotentMutation<TData = unknown, TError = Error, TVariable
     (onOpenChange: (open: boolean) => void) =>
       (open: boolean) => {
         if (!open && inFlightRef.current) return;
-        if (!open) keyRef.current = null;
+        if (!open) resetKey();
         onOpenChange(open);
       },
-    []
+    [resetKey]
   );
 
   return {
     ...mutation,
     mutate: guardedMutate,
     mutateAsync: guardedMutateAsync,
-    isPending: mutation.isPending || isLockedPending,
-    isSlow,
+    isPending: mutation.isPending || state.isPending,
+    isSlow: state.isSlow,
+    idempotencyKey: state.idempotencyKey,
+    getIdempotencyKey,
     run,
     resetKey,
     guardOpenChange,

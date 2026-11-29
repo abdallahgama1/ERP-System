@@ -275,18 +275,28 @@ Count It Keep It ERP enforces end-to-end duplicate-submission protection across 
 - **Concurrent leader wait & stale recovery:** Followers wait up to `IDEMPOTENCY_WAIT_TIMEOUT_MS` (default `25s`) before returning `409 IDEMPOTENCY_IN_PROGRESS`. Abandoned `in_progress` rows past `locked_until` (`IDEMPOTENCY_IN_PROGRESS_TIMEOUT_MS`, default `60s`) are safely recovered.
 - **24-hour TTL:** Completed records expire after `IDEMPOTENCY_TTL_HOURS` (default `24h`) and are purged by `POST /api/admin/jobs/housekeeping`.
 
-### 8.3 What Is Never Cached & Secret Scrubbing
+### 8.3 Stored vs Released Responses & Secret Scrubbing
 
-- Responses with status **`5xx`**, **`401`**, **`403`**, **`408`**, or **`429`** are **never cached**; the `in_progress` lock is immediately released so the client can retry with the **same** `Idempotency-Key`.
+Confirmed directly from `isCacheableIdempotencyStatus()` in [idempotency.ts](file:///c:/Users/mohamed/Desktop/count-it-keep-it/backend/src/middleware/idempotency.ts):
+
+| HTTP Status | Stored in `idempotency_keys`? | Same Key + Same Payload | Same Key + Different Payload | Frontend Key Action |
+| :--- | :--- | :--- | :--- | :--- |
+| **`2xx` / `3xx`** (`200`, `201`, `204`) | **Yes** (same DB tx for transactional routes; `onSend` for external-I/O routes) | Replays cached status & scrubbed body (`Idempotency-Replayed: true`) | `422 IDEMPOTENCY_KEY_REUSE_MISMATCH` | Rotate atomically when re-enabling |
+| **Deterministic `4xx`** (`400`, `404`, `409` domain conflict, `422`, etc.) | **Yes** (`onSend` caches status & scrubbed body) | Replays cached `4xx` response (`Idempotency-Replayed: true`) | `422 IDEMPOTENCY_KEY_REUSE_MISMATCH` | **Rotate atomically** in same state update as `isPending: false` |
+| **`409 IDEMPOTENCY_IN_PROGRESS`** (wait timeout) | **No** (thrown before acquiring record; leader owns row) | Safe to retry with same key | `422` if payload changed | Keep same key |
+| **`401` / `403`** (auth / RBAC) | **No** (`in_progress` row released immediately) | Executes fresh | Executes fresh | Keep / re-auth |
+| **`408` / `429`** (timeout / rate limit) | **No** (`in_progress` row released immediately) | Executes fresh (safe retry) | Executes fresh | Keep same key |
+| **`5xx` (`500`, `502`, `503`, `504`) & uncaught errors / aborts** | **No** (`in_progress` row released in `onError`/`onSend`/`onResponse`) | Executes fresh (safe retry) | Executes fresh | Keep same key |
+
 - Auth/session/MFA/reset-token/PIN routes are completely excluded from `idempotency_keys`.
 - As defense-in-depth, `scrubSecretsFromStoredResponse()` recursively strips any response property matching `SENSITIVE_RESPONSE_KEY_RE` (`password`, `token`, `resetPath`, `secret`, `totpSecret`, `recoveryCodes`, `pinHash`, API keys, etc.) before writing `response_body`.
 
 ### 8.4 Frontend Retry Key Lifecycle & Cross-Refresh `409 POSSIBLE_DUPLICATE`
 
-- **Frontend retry behavior:**
-  - On `5xx`, `408`, `429`, or network abort: the submit button re-enables with form values intact and **reuses the same `Idempotency-Key`**.
-  - On `400`/`409`/`422` validation/conflict errors: the dialog stays open and editable and **rotates to a new `Idempotency-Key`** for the edited resubmission.
-  - Closing and reopening a dialog clears all pending state and resets the key.
+- **Atomic frontend key rotation (`useIdempotentAction` / `useIdempotentMutation`):**
+  - On `5xx`, `408`, `429`, `409 IDEMPOTENCY_IN_PROGRESS`, or network abort: the submit button re-enables with form values intact and **reuses the same `Idempotency-Key`**.
+  - On deterministic `4xx` (`400`/`409`/`422`) validation/conflict errors or success: the hook updates `isPending: false` (button enabled) and rotates `idempotencyKey` to a fresh UUID in a **single atomic React state update** (with `keyRef.current` updated synchronously beforehand), guaranteeing there is **never** a render where the button is enabled with the old cached key.
+  - Closing and reopening a dialog clears all pending state and rotates the key.
 - **Cross-refresh duplicate guard (`409 POSSIBLE_DUPLICATE`):** Even if a user refreshes the page or opens a new tab (generating a fresh `Idempotency-Key`), **Sales Invoices**, **Received Payments**, **Vendor Payments (`payments-made`)**, and **Expense Claims** check for an active (non-voided/non-cancelled/non-rejected) matching transaction (same company, counterparty/payee, amount within `±0.01`, and UTC calendar date) created within the last **5 minutes**. If found, the API returns `409 POSSIBLE_DUPLICATE` with the existing document number, amount, date, and EN/AR warning; the UI opens `PossibleDuplicateDialog` where the operator can cancel or explicitly override with `confirmDuplicate: true`.
 - **POS Offline Sync Compatibility:** Online POS checkouts bind `offlineClientTxId` to the action's `Idempotency-Key` with a deterministic payload. Offline sales queued in IndexedDB deduplicate both at the HTTP middleware layer (same `Idempotency-Key` → replayed) and at the per-item POS sync layer (different HTTP `Idempotency-Key`, same `offlineClientTxId` → `status: "deduplicated"`).
 - **Pre-deploy duplicate check:** `scripts/deploy.sh` runs `npm run ops:check-duplicates` before applying migrations so natural-key unique indexes never fail unexpectedly on production upgrades.

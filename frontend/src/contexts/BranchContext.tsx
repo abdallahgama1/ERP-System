@@ -33,8 +33,13 @@ interface BranchContextType {
   activeBranch: ErpBranch | null;
   canViewAllBranches: boolean;
   isLoading: boolean;
+  /** True once initial branch + preference hydration has either succeeded or failed (never stays false forever). */
+  isSettled: boolean;
+  /** Non-null when loading branches failed; UI renders an error banner with retry instead of spinning forever. */
+  branchError: Error | null;
   setActiveBranchId: (branchId: string | "all") => Promise<void>;
   refreshBranches: () => Promise<void>;
+  retryBranches: () => Promise<void>;
 }
 
 const BranchContext = createContext<BranchContextType | undefined>(undefined);
@@ -113,6 +118,11 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
     ]);
   }, [user, canViewAllBranches, queryClient]);
 
+  const retryBranches = useCallback(async () => {
+    if (!user) return;
+    await Promise.all([branchesQuery.refetch(), preferencesQuery.refetch()]);
+  }, [user, branchesQuery, preferencesQuery]);
+
   // Subscribe to server-sent live update events
   useEffect(() => {
     if (!user) return;
@@ -184,6 +194,12 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
   );
 
   const isLoading = Boolean(user) && (branchesQuery.isLoading || (!canViewAllBranches && directoryQuery.isLoading));
+  const isSettled = !user || (!branchesQuery.isPending && !preferencesQuery.isPending);
+  const branchError = useMemo<Error | null>(() => {
+    if (!user || !branchesQuery.isError) return null;
+    if (branchesQuery.error instanceof Error) return branchesQuery.error;
+    return new Error("Failed to load branches");
+  }, [user, branchesQuery.isError, branchesQuery.error]);
 
   const value = useMemo(
     () => ({
@@ -193,8 +209,11 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
       activeBranch,
       canViewAllBranches,
       isLoading,
+      isSettled,
+      branchError,
       setActiveBranchId,
       refreshBranches,
+      retryBranches,
     }),
     [
       branches,
@@ -203,8 +222,11 @@ export function BranchProvider({ children }: { children: React.ReactNode }) {
       activeBranch,
       canViewAllBranches,
       isLoading,
+      isSettled,
+      branchError,
       setActiveBranchId,
       refreshBranches,
+      retryBranches,
     ]
   );
 
@@ -217,4 +239,13 @@ export function useBranch() {
     throw new Error("useBranch must be used within a BranchProvider");
   }
   return ctx;
+}
+
+/**
+ * Returns whether `BranchContext` has settled its initial branch/preference load.
+ * Safe to call outside `BranchProvider` (defaults to `true` in isolated unit tests).
+ */
+export function useBranchSettled(): boolean {
+  const ctx = useContext(BranchContext);
+  return ctx ? ctx.isSettled : true;
 }

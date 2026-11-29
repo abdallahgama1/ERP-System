@@ -192,14 +192,76 @@ export function getFrontendSentryConfig(): { dsn: string; environment: string } 
 
 type SentryReactModule = typeof import("@sentry/react");
 
+interface BufferedFrontendError {
+  error: unknown;
+  errorInfo?: { componentStack?: string | null };
+}
+
+const MAX_BUFFERED_ERRORS = 50;
+
+let sentryLoader: () => Promise<SentryReactModule> = () => import("@sentry/react");
 let sentryModulePromise: Promise<SentryReactModule> | null = null;
+let sentryInitPromise: Promise<boolean> | null = null;
 let frontendSentryInitialized = false;
+let earlyListenersInstalled = false;
+const pendingErrorBuffer: BufferedFrontendError[] = [];
+
+function pushBufferedError(entry: BufferedFrontendError): void {
+  if (pendingErrorBuffer.length >= MAX_BUFFERED_ERRORS) {
+    pendingErrorBuffer.shift();
+  }
+  pendingErrorBuffer.push(entry);
+}
+
+function onEarlyWindowError(ev: WindowEventMap["error"]): void {
+  const err = ev.error ?? new Error(ev.message || "Unhandled window error");
+  pushBufferedError({ error: err });
+}
+
+function onEarlyUnhandledRejection(ev: PromiseRejectionEvent): void {
+  const reason = ev.reason ?? new Error("Unhandled promise rejection");
+  pushBufferedError({ error: reason });
+}
+
+function installEarlyErrorListeners(): void {
+  if (earlyListenersInstalled || typeof window === "undefined") return;
+  earlyListenersInstalled = true;
+  window.addEventListener("error", onEarlyWindowError);
+  window.addEventListener("unhandledrejection", onEarlyUnhandledRejection);
+}
+
+function removeEarlyErrorListeners(): void {
+  if (!earlyListenersInstalled || typeof window === "undefined") return;
+  earlyListenersInstalled = false;
+  window.removeEventListener("error", onEarlyWindowError);
+  window.removeEventListener("unhandledrejection", onEarlyUnhandledRejection);
+}
 
 async function loadSentrySdk(): Promise<SentryReactModule> {
   if (!sentryModulePromise) {
-    sentryModulePromise = import("@sentry/react");
+    sentryModulePromise = sentryLoader();
   }
   return sentryModulePromise;
+}
+
+function sendWithSdk(
+  Sentry: SentryReactModule,
+  entry: BufferedFrontendError
+): string | undefined {
+  if (entry.errorInfo?.componentStack) {
+    return Sentry.captureReactException(entry.error, {
+      componentStack: entry.errorInfo.componentStack,
+    });
+  }
+  return Sentry.captureException(entry.error);
+}
+
+function flushBufferedErrors(Sentry: SentryReactModule): void {
+  if (pendingErrorBuffer.length === 0) return;
+  const queued = pendingErrorBuffer.splice(0, pendingErrorBuffer.length);
+  for (const entry of queued) {
+    sendWithSdk(Sentry, entry);
+  }
 }
 
 export async function initFrontendSentry(): Promise<boolean> {
@@ -210,19 +272,37 @@ export async function initFrontendSentry(): Promise<boolean> {
   if (frontendSentryInitialized) {
     return true;
   }
+  if (sentryInitPromise) {
+    return sentryInitPromise;
+  }
 
-  const Sentry = await loadSentrySdk();
-  const options: BrowserOptions = {
-    dsn,
-    environment,
-    sendDefaultPii: false,
-    tracesSampleRate: 0,
-    beforeSend: (event) => scrubSentryEvent(event),
-    beforeBreadcrumb: (breadcrumb) => scrubSentryBreadcrumb(breadcrumb),
-  };
-  Sentry.init(options);
-  frontendSentryInitialized = true;
-  return true;
+  // Install lightweight synchronous early listeners BEFORE the dynamic `@sentry/react` chunk finishes loading
+  // so any runtime error thrown during boot is buffered and flushed once Sentry initializes.
+  installEarlyErrorListeners();
+
+  sentryInitPromise = (async () => {
+    try {
+      const Sentry = await loadSentrySdk();
+      const options: BrowserOptions = {
+        dsn,
+        environment,
+        sendDefaultPii: false,
+        tracesSampleRate: 0,
+        beforeSend: (event) => scrubSentryEvent(event),
+        beforeBreadcrumb: (breadcrumb) => scrubSentryBreadcrumb(breadcrumb),
+      };
+      Sentry.init(options);
+      frontendSentryInitialized = true;
+      removeEarlyErrorListeners();
+      flushBufferedErrors(Sentry);
+      return true;
+    } catch {
+      sentryInitPromise = null;
+      return false;
+    }
+  })();
+
+  return sentryInitPromise;
 }
 
 export async function captureFrontendException(
@@ -232,13 +312,30 @@ export async function captureFrontendException(
   if (!getFrontendSentryConfig().dsn) {
     return undefined;
   }
-  const ready = await initFrontendSentry();
-  if (!ready) {
+
+  // If Sentry is not yet initialized, buffer the error synchronously so it cannot be lost
+  // even if the SDK chunk takes time to download, then kick off lazy initialization.
+  if (!frontendSentryInitialized) {
+    pushBufferedError({ error, errorInfo });
+    await initFrontendSentry();
     return undefined;
   }
+
   const Sentry = await loadSentrySdk();
-  if (errorInfo?.componentStack) {
-    return Sentry.captureReactException(error, { componentStack: errorInfo.componentStack });
-  }
-  return Sentry.captureException(error);
+  return sendWithSdk(Sentry, { error, errorInfo });
+}
+
+/**
+ * Test-only reset helper so unit tests can verify lazy loading, pre-load error buffering,
+ * and unconfigured no-op behavior deterministically.
+ */
+export function __resetFrontendSentryForTests(
+  customLoader?: () => Promise<SentryReactModule>
+): void {
+  removeEarlyErrorListeners();
+  pendingErrorBuffer.length = 0;
+  sentryModulePromise = null;
+  sentryInitPromise = null;
+  frontendSentryInitialized = false;
+  sentryLoader = customLoader ?? (() => import("@sentry/react"));
 }
