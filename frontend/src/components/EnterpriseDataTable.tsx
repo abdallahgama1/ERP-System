@@ -150,11 +150,15 @@ export function EnterpriseDataTable<T>({
     onSelectedIdsChange?.(next);
   };
 
-  // Saved Views state
-  const savedViewsQuery = useSavedViewsQuery(savedViewsResource, Boolean(savedViewsResource));
+  // Saved Views state (fetched lazily when user opens the Saved Views menu or Save View popover)
+  const [viewsMenuOpen, setViewsMenuOpen] = useState(false);
+  const [savePopoverOpen, setSavePopoverOpen] = useState(false);
+  const savedViewsQuery = useSavedViewsQuery(
+    savedViewsResource,
+    Boolean(savedViewsResource) && (viewsMenuOpen || savePopoverOpen)
+  );
   const { createSavedView, deleteSavedView } = useSavedViewMutations();
   const savedViews = useMemo(() => savedViewsQuery.data?.views ?? [], [savedViewsQuery.data]);
-  const [savePopoverOpen, setSavePopoverOpen] = useState(false);
   const [newViewName, setNewViewName] = useState("");
   const [newViewDefault, setNewViewDefault] = useState(false);
   const appliedDefaultRef = useRef<string | null>(null);
@@ -321,7 +325,7 @@ export function EnterpriseDataTable<T>({
           {/* Saved Views */}
           {savedViewsResource && (
             <div className="flex items-center gap-1">
-              <DropdownMenu>
+              <DropdownMenu open={viewsMenuOpen} onOpenChange={setViewsMenuOpen}>
                 <DropdownMenuTrigger asChild>
                   <Button type="button" variant="outline" size="sm" data-testid="saved-views-trigger">
                     <Bookmark className="h-4 w-4 me-1.5" />

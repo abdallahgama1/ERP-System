@@ -86,16 +86,15 @@ export default function JournalEntries() {
   });
   const filteredEntries = journalPage?.entries ?? [];
   const pageInfo = journalPage?.pageInfo;
-  const { data: accounts = [] } = useAccountsQuery();
-  const { data: costCenters = [] } = useCostCentersQuery();
-  const { data: currencyData } = useCurrenciesQuery();
-  const { createJournalEntry, reverseJournalEntry } = useAccountingMutations();
-
   const [selectedEntry, setSelectedEntry] = useState<JournalEntryDto | null>(null);
   const [reverseTarget, setReverseTarget] = useState<JournalEntryDto | null>(null);
   const [reverseReason, setReverseReason] = useState("");
 
   const [createOpen, setCreateOpen] = useState(false);
+  const { data: accounts = [] } = useAccountsQuery();
+  const { data: costCenters = [] } = useCostCentersQuery(false, createOpen || Boolean(selectedEntry));
+  const { data: currencyData } = useCurrenciesQuery(createOpen);
+  const { createJournalEntry, reverseJournalEntry } = useAccountingMutations();
   const [entryDate, setEntryDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [newBranchId, setNewBranchId] = useState<string>("none");
   const [referenceNumber, setReferenceNumber] = useState("");

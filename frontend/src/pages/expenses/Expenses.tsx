@@ -69,9 +69,14 @@ export default function Expenses() {
   });
   const claims = claimsPage?.claims ?? [];
 
-  const { data: accounts = [] } = useAccountsQuery();
-  const { data: costCenters = [] } = useCostCentersQuery(true);
-  const { data: treasuryAccounts = [] } = useTreasuryAccountsQuery();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [payTarget, setPayTarget] = useState<ExpenseClaimDto | null>(null);
+  const [settleTreasuryId, setSettleTreasuryId] = useState("");
+  const [settleRef, setSettleRef] = useState("");
+
+  const { data: accounts = [] } = useAccountsQuery(createOpen);
+  const { data: costCenters = [] } = useCostCentersQuery(true, createOpen);
+  const { data: treasuryAccounts = [] } = useTreasuryAccountsQuery(createOpen || Boolean(payTarget));
   const { createClaim, submitClaim, reviewClaim, payClaim } = useExpenseMutations();
   const rowLocks = useActionLocks();
 
@@ -87,7 +92,6 @@ export default function Expenses() {
     [expenseGlAccounts]
   );
 
-  const [createOpen, setCreateOpen] = useState(false);
   const [paymentMode, setPaymentMode] = useState<ExpensePaymentMode>("direct_treasury");
   const [treasuryAccountId, setTreasuryAccountId] = useState("none");
   const [branchId, setBranchId] = useState("none");
@@ -105,9 +109,11 @@ export default function Expenses() {
     );
   }, [defaultExpenseAccountId]);
 
-  const [payTarget, setPayTarget] = useState<ExpenseClaimDto | null>(null);
-  const [settleTreasuryId, setSettleTreasuryId] = useState("");
-  const [settleRef, setSettleRef] = useState("");
+  useEffect(() => {
+    if (createOpen && treasuryAccountId === "none" && treasuryAccounts.length > 0) {
+      setTreasuryAccountId(treasuryAccounts[0]!.id);
+    }
+  }, [createOpen, treasuryAccountId, treasuryAccounts]);
 
   const openCreateDialog = () => {
     setPaymentMode("direct_treasury");

@@ -1,7 +1,8 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIdempotentMutation as useMutation } from "@/hooks/useIdempotentSubmit";
-import type { OffsetPageInfo } from "@erp/shared";
+import type { OffsetPageInfo, PurchaseOrderOptionDto, VendorOptionDto } from "@erp/shared";
 import { useAuth } from "@/contexts/AuthContext";
+import { useBranchSettled } from "@/contexts/BranchContext";
 import { apiRequest } from "@/lib/api-client";
 import { erpQueryKeys } from "./queryKeys";
 import { daysFromTerms, termsFromDays } from "./useSalesQueries";
@@ -32,6 +33,7 @@ export interface ApiVendor {
   taxNumber: string;
   currency: string;
   paymentTermsDays: number;
+  payablesBalance?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -442,8 +444,48 @@ export interface VendorsPageFilters {
   q?: string;
 }
 
+export function useVendorOptionsQuery(q?: string, enabled = true, limit = 100) {
+  const { user } = useAuth();
+  const trimmed = q?.trim() ?? "";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (trimmed) params.set("q", trimmed);
+
+  return useQuery({
+    queryKey: [...erpQueryKeys.purchases.vendors(), "options", { q: trimmed, limit }],
+    queryFn: () =>
+      apiRequest<{ items: VendorOptionDto[]; limit: number }>(`/api/vendors/options?${params.toString()}`),
+    enabled: Boolean(user) && enabled,
+    staleTime: 60_000,
+  });
+}
+
+export function usePurchaseOrderOptionsQuery(
+  filters: { branchId?: string; vendorId?: string; status?: string; q?: string; limit?: number } = {},
+  enabled = true
+) {
+  const { user } = useAuth();
+  const limit = filters.limit ?? 100;
+  const trimmed = filters.q?.trim() ?? "";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
+  if (filters.vendorId) params.set("vendorId", filters.vendorId);
+  if (filters.status && filters.status !== "all") params.set("status", filters.status);
+  if (trimmed) params.set("q", trimmed);
+
+  return useQuery({
+    queryKey: [...erpQueryKeys.purchases.orders(), "options", { ...filters, q: trimmed, limit }],
+    queryFn: () =>
+      apiRequest<{ items: PurchaseOrderOptionDto[]; limit: number }>(
+        `/api/purchase-orders/options?${params.toString()}`
+      ),
+    enabled: Boolean(user) && enabled,
+    staleTime: 60_000,
+  });
+}
+
 export function useVendorsPageQuery(filters: VendorsPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -466,7 +508,7 @@ export function useVendorsPageQuery(filters: VendorsPageFilters = {}, enabled = 
         `/api/vendors?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 
@@ -500,6 +542,7 @@ export interface PurchaseOrdersPageFilters {
 
 export function usePurchaseOrdersPageQuery(filters: PurchaseOrdersPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -526,7 +569,7 @@ export function usePurchaseOrdersPageQuery(filters: PurchaseOrdersPageFilters = 
         `/api/purchase-orders?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 
@@ -558,6 +601,7 @@ export interface VendorBillsPageFilters {
 
 export function useVendorBillsPageQuery(filters: VendorBillsPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -584,7 +628,7 @@ export function useVendorBillsPageQuery(filters: VendorBillsPageFilters = {}, en
         `/api/vendor-bills?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 

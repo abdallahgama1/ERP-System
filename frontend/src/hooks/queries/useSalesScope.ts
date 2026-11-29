@@ -753,20 +753,22 @@ export function useSalesScope(options: SalesScopeOptions = {}) {
     async (
       id: string,
       amount: number,
-      confirmDuplicate = false
+      confirmDuplicate = false,
+      explicitCustomerId?: string
     ): Promise<
       | { ok: true }
       | { ok: false; error: string; status?: number; code?: string; duplicateWarning?: PossibleDuplicateWarning }
     > => {
       const inv = invoices.find((i) => i.id === id);
-      if (!inv) return { ok: false, error: "Invoice not found" };
+      const customerId = explicitCustomerId ?? inv?.customerId;
+      if (!customerId) return { ok: false, error: "Invoice not found" };
       const res = await createReceivedPayment({
-        customerId: inv.customerId,
+        customerId,
         paymentDate: new Date().toISOString().slice(0, 10),
         method: "bank",
         amount,
         confirmDuplicate,
-        allocations: [{ invoiceId: inv.id, amount }],
+        allocations: [{ invoiceId: id, amount }],
       });
       return res.ok ? { ok: true } : res;
     },

@@ -79,7 +79,7 @@ const Vendors = () => {
   const canCreate = can("purchases", "create");
   const canEdit = can("purchases", "edit");
   const canDelete = can("purchases", "delete");
-  const { vendors, addVendor, updateVendor, deleteVendor, vendorPayables } = usePurchasingScope({ vendors: true, bills: true });
+  const { addVendor, updateVendor, deleteVendor } = usePurchasingScope();
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState(1);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
@@ -108,12 +108,13 @@ const Vendors = () => {
         paymentTerms: termsFromDays(v.paymentTermsDays),
         billingAddress: v.address || undefined,
         shippingAddress: v.address || undefined,
-        payablesBalance: vendorPayables(v.id),
+        payablesBalance: v.payablesBalance ?? 0,
         createdAt: v.createdAt,
         updatedAt: v.updatedAt,
       })),
-    [vendorsPage, vendorPayables]
+    [vendorsPage]
   );
+  const vendors = filteredVendors;
 
   const resetForm = () => {
     setFormData(initialFormData);
@@ -346,7 +347,7 @@ const Vendors = () => {
                         )}
                       </TableCell>
                       <TableCell className="text-end font-medium">
-                        {vendor.currency} {vendorPayables(vendor.id).toFixed(2)}
+                        {vendor.currency} {(vendor.payablesBalance ?? 0).toFixed(2)}
                       </TableCell>
                       <TableCell className="text-end">
                         <div className="flex justify-end gap-2">

@@ -71,7 +71,7 @@ export default function Customers() {
   const canCreate = can("sales", "create");
   const canEdit = can("sales", "edit");
   const canDelete = can("sales", "delete");
-  const { customers, addCustomer, updateCustomer, deleteCustomer, customerReceivables } = useSalesScope({ customers: true, invoices: true });
+  const { addCustomer, updateCustomer, deleteCustomer } = useSalesScope();
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState(false);
@@ -86,6 +86,11 @@ export default function Customers() {
     pageSize: 25,
     q: search,
   });
+
+  const receivablesByCustomer = useMemo(
+    () => new Map((customersPage?.customers ?? []).map((c) => [c.id, c.receivablesBalance ?? 0])),
+    [customersPage]
+  );
 
   const filtered = useMemo<Customer[]>(
     () =>
@@ -109,6 +114,8 @@ export default function Customers() {
       })),
     [customersPage]
   );
+  const customers = filtered;
+  const customerReceivables = (id: string) => receivablesByCustomer.get(id) ?? 0;
 
   const openDialog = (customer?: Customer) => {
     if (customer) {

@@ -12,11 +12,14 @@ import { PermissionsProvider } from "./contexts/PermissionsContext";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 import { RequirePermission } from "./components/auth/RequirePermission";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { AppLayout } from "./components/layout/AppLayout";
 import Login from "./pages/Login";
-import Signup from "./pages/Signup";
-import ResetPassword from "./pages/ResetPassword";
-import NotFound from "./pages/NotFound";
+
+const AppLayout = lazy(() =>
+  import("./components/layout/AppLayout").then((m) => ({ default: m.AppLayout }))
+);
+const Signup = lazy(() => import("./pages/Signup"));
+const ResetPassword = lazy(() => import("./pages/ResetPassword"));
+const NotFound = lazy(() => import("./pages/NotFound"));
 
 const Dashboard = lazy(() => import("./pages/Dashboard"));
 const Products = lazy(() => import("./pages/Products"));
@@ -92,6 +95,7 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: 30_000,
       refetchOnWindowFocus: false,
+      retry: 1,
     },
   },
 });
@@ -103,9 +107,10 @@ const guard = (module: PermissionModule, element: ReactNode, action: PermissionA
 );
 
 const BackOfficeWorkspace = () => (
-  <AppLayout>
-    <Suspense fallback={<PageLoader />}>
-      <Routes>
+  <Suspense fallback={<PageLoader />}>
+    <AppLayout>
+      <Suspense fallback={<PageLoader />}>
+        <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/products" element={guard("products", <Products />)} />
         <Route path="/branches" element={guard("branches", <Branches />)} />
@@ -196,8 +201,9 @@ const BackOfficeWorkspace = () => (
         <Route path="/settings" element={guard("settings", <Settings />)} />
         <Route path="*" element={<NotFound />} />
       </Routes>
-    </Suspense>
-  </AppLayout>
+      </Suspense>
+    </AppLayout>
+  </Suspense>
 );
 
 const App = () => (
@@ -213,8 +219,22 @@ const App = () => (
                   <Sonner />
                   <Routes>
                     <Route path="/login" element={<Login />} />
-                    <Route path="/signup" element={<Signup />} />
-                    <Route path="/reset-password" element={<ResetPassword />} />
+                    <Route
+                      path="/signup"
+                      element={
+                        <Suspense fallback={<PageLoader />}>
+                          <Signup />
+                        </Suspense>
+                      }
+                    />
+                    <Route
+                      path="/reset-password"
+                      element={
+                        <Suspense fallback={<PageLoader />}>
+                          <ResetPassword />
+                        </Suspense>
+                      }
+                    />
                     {/* Dedicated lightweight POS / Cashier Register PWA workspace */}
                     <Route
                       path="/pos/*"

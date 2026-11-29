@@ -1,7 +1,8 @@
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIdempotentMutation as useMutation } from "@/hooks/useIdempotentSubmit";
-import type { CursorPageInfo, OffsetPageInfo } from "@erp/shared";
+import type { CursorPageInfo, OffsetPageInfo, ProductOptionDto } from "@erp/shared";
 import { useAuth } from "@/contexts/AuthContext";
+import { useBranchSettled } from "@/contexts/BranchContext";
 import { apiRequest } from "@/lib/api-client";
 import { erpQueryKeys } from "./queryKeys";
 import type {
@@ -423,8 +424,29 @@ export interface ProductsPageFilters {
   branchId?: string;
 }
 
+export function useProductOptionsQuery(
+  filters: { branchId?: string; q?: string; limit?: number } = {},
+  enabled = true
+) {
+  const { user } = useAuth();
+  const limit = filters.limit ?? 100;
+  const trimmed = filters.q?.trim() ?? "";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
+  if (trimmed) params.set("q", trimmed);
+
+  return useQuery({
+    queryKey: [...erpQueryKeys.inventory.products(), "options", { branchId: filters.branchId ?? "all", q: trimmed, limit }],
+    queryFn: () =>
+      apiRequest<{ items: ProductOptionDto[]; limit: number }>(`/api/products/options?${params.toString()}`),
+    enabled: Boolean(user) && enabled,
+    staleTime: 60_000,
+  });
+}
+
 export function useProductsPageQuery(filters: ProductsPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -454,7 +476,7 @@ export function useProductsPageQuery(filters: ProductsPageFilters = {}, enabled 
         pageInfo: OffsetPageInfo;
       }>(`/api/products?${params.toString()}`),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 

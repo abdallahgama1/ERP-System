@@ -10,7 +10,7 @@ import {
   type PermissionAction,
   type PermissionModule,
   type RolePermissionMatrix,
-} from "@erp/shared";
+} from "@erp/shared/permissions";
 import { apiRequest } from "@/lib/api-client";
 import { useAuth } from "@/contexts/AuthContext";
 import { erpQueryKeys } from "@/hooks/queries/queryKeys";

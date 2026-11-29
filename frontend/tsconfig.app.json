@@ -28,6 +28,12 @@
       "@/*": [
         "./src/*"
       ],
+      "@erp/shared/constants": [
+        "../packages/shared/src/constants.ts"
+      ],
+      "@erp/shared/permissions": [
+        "../packages/shared/src/permissions.ts"
+      ],
       "@erp/shared": [
         "../packages/shared/src/index.ts"
       ]

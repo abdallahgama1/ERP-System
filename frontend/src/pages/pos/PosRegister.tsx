@@ -228,16 +228,18 @@ export default function PosRegister() {
     }
   }, [activeBranchId, branches, newTermBranchId]);
 
-  // Load catalog + active shift + cashiers when terminal changes
+  // Load catalog + cashiers + bind terminal in parallel (avoiding sequential bind -> fetch waterfall).
+  // `GET /api/pos/terminals` already includes `term.activeShift`, so only re-fetch `/api/pos/shifts/active`
+  // when explicitly refreshing after a sync/shift operation.
   const loadTerminalContext = useCallback(
-    async (term: PosTerminalDto) => {
+    async (term: PosTerminalDto, options?: { refreshShift?: boolean }) => {
       await refreshOutboxCount(term.id);
       try {
-        await apiRequest("/api/pos/terminal/bind", {
-          method: "POST",
-          body: { terminalId: term.id },
-        });
-        const [catalogRes, shiftRes, cashiersRes] = await Promise.all([
+        const [, catalogRes, cashiersRes, shiftRes] = await Promise.all([
+          apiRequest("/api/pos/terminal/bind", {
+            method: "POST",
+            body: { terminalId: term.id },
+          }),
           apiRequest<{
             branchId: string;
             currency: string;
@@ -248,14 +250,19 @@ export default function PosRegister() {
             products: PosCatalogProduct[];
             customers: PosCatalogCustomer[];
           }>(`/api/pos/catalog?branchId=${term.branchId}`),
-          apiRequest<{ shift: PosShiftDto | null }>(`/api/pos/shifts/active?terminalId=${term.id}`),
           apiRequest<{ cashiers: PosCashierOption[] }>(`/api/pos/cashiers?branchId=${term.branchId}`),
+          options?.refreshShift
+            ? apiRequest<{ shift: PosShiftDto | null }>(`/api/pos/shifts/active?terminalId=${term.id}`)
+            : Promise.resolve({ shift: term.activeShift ?? null }),
         ]);
 
         setProducts(catalogRes.products);
         setCustomers(catalogRes.customers);
         setCashiers(cashiersRes.cashiers);
-        setActiveShift(shiftRes.shift);
+        if (options?.refreshShift) {
+          setActiveShift(shiftRes.shift);
+          await savePosState(`active_shift:${term.id}`, shiftRes.shift);
+        }
         setCatalogMeta({
           currency: catalogRes.currency,
           companyName: catalogRes.companyName,
@@ -277,7 +284,6 @@ export default function PosRegister() {
           taxRegistrationNumber: catalogRes.taxRegistrationNumber,
           syncedAt: catalogRes.syncedAt,
         });
-        await savePosState(`active_shift:${term.id}`, shiftRes.shift);
       } catch {
         // Offline fallback from IndexedDB
         const cached = await loadPosCatalogCache();
@@ -324,7 +330,7 @@ export default function PosRegister() {
           title: t("pos.syncComplete", "Offline sales synced"),
           description: `${summary.synced} synced, ${summary.conflicts} conflict(s), ${summary.deduplicated} deduplicated`,
         });
-        await loadTerminalContext(selectedTerminal);
+        await loadTerminalContext(selectedTerminal, { refreshShift: true });
       }
     } catch (err) {
       toast({

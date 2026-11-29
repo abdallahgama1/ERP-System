@@ -5,10 +5,12 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   plugins: [react()],
   resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./src"),
-      "@erp/shared": path.resolve(__dirname, "../packages/shared/src/index.ts"),
-    },
+    alias: [
+      { find: "@", replacement: path.resolve(__dirname, "./src") },
+      { find: "@erp/shared/constants", replacement: path.resolve(__dirname, "../packages/shared/src/constants.ts") },
+      { find: "@erp/shared/permissions", replacement: path.resolve(__dirname, "../packages/shared/src/permissions.ts") },
+      { find: "@erp/shared", replacement: path.resolve(__dirname, "../packages/shared/src/index.ts") },
+    ],
   },
   test: {
     environment: "jsdom",

@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
-import { DEFAULT_COMPANY_ID, type UserCompanySummaryDto } from "@erp/shared";
+import { DEFAULT_COMPANY_ID } from "@erp/shared/constants";
+import type { UserCompanySummaryDto } from "@erp/shared";
 import { apiRequest } from "@/lib/api-client";
 import type { ModulePermissionFlags, User } from "@/types";
 
@@ -23,6 +24,7 @@ type LoginApiResponse =
 interface AuthContextType {
   user: User | null;
   posSession: PosSessionMeta | null;
+  unreadNotificationsCount: number;
   isLoading: boolean;
   activeCompanyId: string;
   companies: UserCompanySummaryDto[];
@@ -48,6 +50,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useContext(QueryClientContext);
   const [user, setUser] = useState<User | null>(null);
   const [posSession, setPosSession] = useState<PosSessionMeta | null>(null);
+  const [unreadNotificationsCount, setUnreadNotificationsCount] = useState<number>(0);
   const [isLoading, setIsLoading] = useState(true);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
@@ -59,12 +62,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshUser = useCallback(async () => {
     try {
-      const res = await apiRequest<{ user: User | null; posSession?: PosSessionMeta | null }>("/api/auth/me");
+      const res = await apiRequest<{
+        user: User | null;
+        posSession?: PosSessionMeta | null;
+        unreadNotificationsCount?: number;
+      }>("/api/auth/me");
       setUser(res.user ?? null);
       setPosSession(res.posSession ?? null);
+      setUnreadNotificationsCount(res.unreadNotificationsCount ?? 0);
     } catch {
       setUser(null);
       setPosSession(null);
+      setUnreadNotificationsCount(0);
     }
   }, []);
 
@@ -72,15 +81,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     (async () => {
       try {
-        const res = await apiRequest<{ user: User | null; posSession?: PosSessionMeta | null }>("/api/auth/me");
+        const res = await apiRequest<{
+          user: User | null;
+          posSession?: PosSessionMeta | null;
+          unreadNotificationsCount?: number;
+        }>("/api/auth/me");
         if (active) {
           setUser(res.user ?? null);
           setPosSession(res.posSession ?? null);
+          setUnreadNotificationsCount(res.unreadNotificationsCount ?? 0);
         }
       } catch {
         if (active) {
           setUser(null);
           setPosSession(null);
+          setUnreadNotificationsCount(0);
         }
       } finally {
         if (active) {
@@ -197,6 +212,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     () => ({
       user,
       posSession,
+      unreadNotificationsCount,
       isLoading,
       activeCompanyId,
       companies,
@@ -218,6 +234,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [
       user,
       posSession,
+      unreadNotificationsCount,
       isLoading,
       activeCompanyId,
       companies,

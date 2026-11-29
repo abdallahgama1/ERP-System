@@ -9,6 +9,7 @@ import type {
 } from "@erp/shared";
 import type { z } from "zod";
 import { useAuth } from "@/contexts/AuthContext";
+import { useBranchSettled } from "@/contexts/BranchContext";
 import { usePermissions } from "@/contexts/PermissionsContext";
 import { apiRequest } from "@/lib/api-client";
 import { erpQueryKeys } from "./queryKeys";
@@ -25,9 +26,10 @@ export interface ExpensesFilterParams {
 export function useExpenseClaimsQuery(params: ExpensesFilterParams = {}) {
   const { user } = useAuth();
   const { can } = usePermissions();
+  const isBranchSettled = useBranchSettled();
   return useQuery({
     queryKey: erpQueryKeys.expenses.list(params as Record<string, unknown>),
-    enabled: Boolean(user) && can("expenses", "view"),
+    enabled: Boolean(user) && isBranchSettled && can("expenses", "view"),
     placeholderData: keepPreviousData,
     queryFn: async () => {
       const qs = new URLSearchParams();

@@ -2307,6 +2307,7 @@ test.describe("Tier 3: Cross-Feature Pairwise Combinations (12 Cases)", () => {
     expect((await page.request.get("/api/exports/invoices?format=csv")).status()).toBe(200);
     await page.goto("/sales/invoices");
     await page.reload();
+    await expect(page.getByRole("button", { name: /Open command palette/i })).toBeVisible();
     const views = (await (await page.request.get("/api/saved-views?resource=invoices")).json()) as {
       views: Array<{ name: string; isDefault: boolean }>;
     };
@@ -2629,6 +2630,7 @@ test.describe("Tier 4: Real-World Enterprise Scenarios (6 Workflows)", () => {
     const viewId = ((await saveRes.json()) as { view: { id: string } }).view.id;
 
     await page.reload();
+    await expect(page.getByRole("button", { name: /Open command palette/i })).toBeVisible();
     const views = (await (await page.request.get("/api/saved-views?resource=invoices")).json()) as {
       views: Array<{ id: string; name: string }>;
     };

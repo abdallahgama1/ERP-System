@@ -1,7 +1,8 @@
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useIdempotentMutation as useMutation } from "@/hooks/useIdempotentSubmit";
-import type { OffsetPageInfo } from "@erp/shared";
+import type { CustomerOptionDto, OffsetPageInfo, SalesOrderOptionDto } from "@erp/shared";
 import { useAuth } from "@/contexts/AuthContext";
+import { useBranchSettled } from "@/contexts/BranchContext";
 import { apiRequest } from "@/lib/api-client";
 import { erpQueryKeys } from "./queryKeys";
 import type {
@@ -34,6 +35,7 @@ export interface ApiCustomer {
   currency: string;
   paymentTermsDays: number;
   creditLimit: number | null;
+  receivablesBalance?: number;
   notes: string;
   createdAt: string;
   updatedAt: string;
@@ -68,8 +70,10 @@ export interface ApiInvoice {
   id: string;
   invoiceNumber: string;
   customerId: string;
+  customerName?: string;
   branchId: string;
   soId: string | null;
+  soNumber?: string | null;
   status: InvoiceStatus;
   source?: "standard" | "opening_balance";
   invoiceDate: string;
@@ -92,6 +96,8 @@ export interface ApiInvoice {
   lines: Array<{
     id: string;
     productId: string | null;
+    productName?: string;
+    productSku?: string;
     description: string;
     quantity: number;
     unitPrice: number;
@@ -440,8 +446,45 @@ export interface CustomersPageFilters {
   q?: string;
 }
 
+export function useCustomerOptionsQuery(q?: string, enabled = true, limit = 100) {
+  const { user } = useAuth();
+  const trimmed = q?.trim() ?? "";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (trimmed) params.set("q", trimmed);
+
+  return useQuery({
+    queryKey: [...erpQueryKeys.sales.customers(), "options", { q: trimmed, limit }],
+    queryFn: () => apiRequest<{ items: CustomerOptionDto[]; limit: number }>(`/api/customers/options?${params.toString()}`),
+    enabled: Boolean(user) && enabled,
+    staleTime: 60_000,
+  });
+}
+
+export function useSalesOrderOptionsQuery(
+  filters: { branchId?: string; customerId?: string; status?: string; q?: string; limit?: number } = {},
+  enabled = true
+) {
+  const { user } = useAuth();
+  const limit = filters.limit ?? 100;
+  const trimmed = filters.q?.trim() ?? "";
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
+  if (filters.customerId) params.set("customerId", filters.customerId);
+  if (filters.status && filters.status !== "all") params.set("status", filters.status);
+  if (trimmed) params.set("q", trimmed);
+
+  return useQuery({
+    queryKey: [...erpQueryKeys.sales.orders(), "options", { ...filters, q: trimmed, limit }],
+    queryFn: () =>
+      apiRequest<{ items: SalesOrderOptionDto[]; limit: number }>(`/api/sales-orders/options?${params.toString()}`),
+    enabled: Boolean(user) && enabled,
+    staleTime: 60_000,
+  });
+}
+
 export function useCustomersPageQuery(filters: CustomersPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -464,7 +507,7 @@ export function useCustomersPageQuery(filters: CustomersPageFilters = {}, enable
         `/api/customers?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 
@@ -498,6 +541,7 @@ export interface SalesOrdersPageFilters {
 
 export function useSalesOrdersPageQuery(filters: SalesOrdersPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -524,7 +568,7 @@ export function useSalesOrdersPageQuery(filters: SalesOrdersPageFilters = {}, en
         `/api/sales-orders?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 
@@ -547,6 +591,7 @@ export interface SalesInvoicesPageFilters {
 
 export function useSalesInvoicesPageQuery(filters: SalesInvoicesPageFilters = {}, enabled = true) {
   const { user } = useAuth();
+  const isBranchSettled = useBranchSettled();
   const page = filters.page ?? 1;
   const pageSize = filters.pageSize ?? 25;
   const params = new URLSearchParams();
@@ -573,7 +618,7 @@ export function useSalesInvoicesPageQuery(filters: SalesInvoicesPageFilters = {}
         `/api/sales-invoices?${params.toString()}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled,
+    enabled: Boolean(user) && isBranchSettled && enabled,
   });
 }
 

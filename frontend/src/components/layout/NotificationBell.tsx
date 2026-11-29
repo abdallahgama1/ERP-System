@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 import { Bell } from "lucide-react";
@@ -6,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useAuth } from "@/contexts/AuthContext";
 import {
   useNotificationMutations,
   useNotificationsQuery,
@@ -14,15 +16,17 @@ import {
 export function NotificationBell() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { data } = useNotificationsQuery({ limit: 20 });
+  const { unreadNotificationsCount } = useAuth();
+  const [open, setOpen] = useState(false);
+  const { data } = useNotificationsQuery({ limit: 20, enabled: open });
   const { markRead, markAllRead } = useNotificationMutations();
 
   const notifications = data?.notifications ?? [];
-  const unreadCount = data?.unreadCount ?? 0;
+  const unreadCount = data ? data.unreadCount : unreadNotificationsCount;
   const top = notifications.slice(0, 6);
 
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
         <Button variant="ghost" size="icon" className="relative" aria-label={t("notifications.title", "Notifications")}>
           <Bell className="h-5 w-5" />

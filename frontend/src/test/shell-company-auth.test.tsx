@@ -155,11 +155,11 @@ describe("Core Shell Deduplication, MFA Challenge & CompanySwitcher", () => {
       expect(getCalls).toContain("/api/branches");
       expect(getCalls).toContain("/api/settings/company");
       expect(getCalls).toContain("/api/settings/preferences");
-      expect(getCalls.some((u) => u.startsWith("/api/notifications"))).toBe(true);
     });
 
-    expect(getCalls.length).toBeLessThanOrEqual(5);
+    expect(getCalls.length).toBeLessThanOrEqual(4);
     expect(getCalls.filter((u) => u === "/api/settings/preferences")).toHaveLength(1);
+    expect(getCalls.some((u) => u.startsWith("/api/notifications"))).toBe(false);
     expect(getCalls).not.toContain("/api/branches?scope=directory");
     expect(getCalls).not.toContain("/api/roles/permissions");
   });

@@ -2,7 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Receipt, Plus, Send, Ban, Trash2, Wallet, Download, QrCode, Mail } from "lucide-react";
 import { downloadInvoicePdf } from "@/lib/pdf/invoicePdf";
-import { useSalesInvoicesPageQuery } from "@/hooks/queries/useSalesQueries";
+import {
+  useCustomerOptionsQuery,
+  useSalesInvoicesPageQuery,
+  useSalesOrderOptionsQuery,
+  type ApiSalesOrder,
+} from "@/hooks/queries/useSalesQueries";
+import { useProductOptionsQuery } from "@/hooks/queries/useInventoryQueries";
+import { apiRequest } from "@/lib/api-client";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -60,8 +67,8 @@ interface DraftLine {
 
 export default function Invoices() {
   const { t } = useTranslation();
-  const { invoices, customers, salesOrders, createInvoice, sendInvoice, cancelInvoice, deleteInvoice, recordInvoicePayment, invoiceBalance } = useSalesScope({ invoices: true, customers: true, salesOrders: true, products: true });
-  const { products, branches } = useInventoryScope({ products: true });
+  const { createInvoice, sendInvoice, cancelInvoice, deleteInvoice, recordInvoicePayment, invoiceBalance } = useSalesScope();
+  const { branches } = useInventoryScope();
   const { activeBranchId } = useBranch();
   const { user } = useAuth();
   const { can } = usePermissions();
@@ -71,7 +78,6 @@ export default function Invoices() {
   const canEdit = can("sales", "edit");
   const canDelete = can("sales", "delete");
   const [emailTarget, setEmailTarget] = useState<Invoice | null>(null);
-  const productMap = useMemo(() => new Map(products.map((p) => [p.productId, p])), [products]);
   const effectiveBranchId = useMemo(
     () =>
       activeBranchId !== "all"
@@ -108,9 +114,57 @@ export default function Invoices() {
     q: searchQuery,
   });
 
+  // Lightweight options loaded lazily ONLY when the Create Invoice dialog is open
+  const { data: customerOptionsRes } = useCustomerOptionsQuery("", dialogOpen);
+  const { data: productOptionsRes } = useProductOptionsQuery({ branchId: effectiveBranchId }, dialogOpen);
+  const { data: soOptionsRes } = useSalesOrderOptionsQuery(
+    {
+      branchId: activeBranchId !== "all" ? activeBranchId : undefined,
+      customerId: customerId ?? undefined,
+    },
+    dialogOpen
+  );
+
+  const customers = useMemo<Customer[]>(
+    () =>
+      (customerOptionsRes?.items ?? []).map((c) => ({
+        id: c.id,
+        displayName: c.name,
+        customerType: "business",
+        currency: c.currency === "SAR" || c.currency === "AED" || c.currency === "EGP" ? c.currency : "USD",
+        paymentTerms: c.paymentTermsDays <= 0 ? "COD" : c.paymentTermsDays <= 15 ? "NET15" : "NET30",
+        createdAt: "",
+        updatedAt: "",
+      })),
+    [customerOptionsRes]
+  );
+
+  const products = useMemo(
+    () =>
+      (productOptionsRes?.items ?? []).map((p) => ({
+        productId: p.id,
+        product_name: p.name,
+        product_sku: p.sku,
+        quantity: p.availableQty ?? 0,
+        sellingPrice: p.sellingPrice,
+        costPrice: p.sellingPrice,
+        brand: "",
+        category: "",
+        unit: p.unit,
+        barcode: p.barcode,
+        itemType: p.itemType,
+        trackingMode: p.trackingMode,
+        requiresExpiry: p.requiresExpiry,
+        pickingStrategy: p.pickingStrategy,
+      })),
+    [productOptionsRes]
+  );
+
+  const productMap = useMemo(() => new Map(products.map((p) => [p.productId, p])), [products]);
   const customerMap = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
   const branchMap = useMemo(() => new Map(branches.map((b) => [b.branchId, b])), [branches]);
-  const soNumberMap = useMemo(() => new Map(salesOrders.map((o) => [o.id, o.soNumber])), [salesOrders]);
+  const soOptions = useMemo(() => soOptionsRes?.items ?? [], [soOptionsRes]);
+  const soNumberMap = useMemo(() => new Map(soOptions.map((o) => [o.id, o.soNumber])), [soOptions]);
 
   const paginatedInvoices = useMemo<Invoice[]>(
     () =>
@@ -118,11 +172,11 @@ export default function Invoices() {
         id: inv.id,
         invoiceNumber: inv.invoiceNumber,
         customerId: inv.customerId,
-        customerName: customerMap.get(inv.customerId)?.displayName ?? "",
+        customerName: inv.customerName || customerMap.get(inv.customerId)?.displayName || "",
         branchId: inv.branchId,
         branchName: branchMap.get(inv.branchId)?.branch_name ?? "",
         salesOrderId: inv.soId ?? undefined,
-        soNumber: inv.soId ? soNumberMap.get(inv.soId) : undefined,
+        soNumber: inv.soNumber ?? (inv.soId ? soNumberMap.get(inv.soId) : undefined),
         invoiceDate: inv.invoiceDate.slice(0, 10),
         dueDate: inv.dueDate.slice(0, 10),
         status: inv.status,
@@ -146,8 +200,8 @@ export default function Invoices() {
           return {
             id: l.id,
             productId: l.productId ?? "",
-            product_name: p?.product_name ?? l.description ?? "",
-            product_sku: p?.product_sku ?? "",
+            product_name: l.productName || p?.product_name || l.description || "",
+            product_sku: l.productSku || p?.product_sku || "",
             quantity: l.quantity,
             unitPrice: l.unitPrice,
             taxPercent: l.taxRate,
@@ -178,17 +232,22 @@ export default function Invoices() {
   }, [detail]);
 
   const invoicedSoIds = useMemo(
-    () => new Set(invoices.map(i => i.salesOrderId).filter((v): v is string => typeof v === "string" && v.length > 0)),
-    [invoices],
+    () => new Set(paginatedInvoices.map(i => i.salesOrderId).filter((v): v is string => typeof v === "string" && v.length > 0)),
+    [paginatedInvoices],
   );
 
   const eligibleOrders = useMemo(
     () =>
-      salesOrders.filter(
-        o => !invoicedSoIds.has(o.id) && o.status !== "Draft" && o.status !== "Cancelled" &&
-          (customerId ? o.customerId === customerId : true),
-      ),
-    [salesOrders, invoicedSoIds, customerId],
+      soOptions
+        .filter(
+          o => !invoicedSoIds.has(o.id) && o.status !== "Draft" && o.status !== "Cancelled" &&
+            (customerId ? o.customerId === customerId : true),
+        )
+        .map((o) => ({
+          ...o,
+          customerName: customerMap.get(o.customerId)?.displayName ?? "",
+        })),
+    [soOptions, invoicedSoIds, customerId, customerMap],
   );
 
   const currency = customers.find(c => c.id === customerId)?.currency || settings.currency;
@@ -212,19 +271,28 @@ export default function Invoices() {
   const pickOrder = (value: string) => {
     setSoId(value);
     if (value === "none") { setLines([]); return; }
-    const order = salesOrders.find(o => o.id === value);
-    if (!order) return;
-    setCustomerId(order.customerId);
-    setLines(
-      order.items.map(i => ({
-        productId: i.productId,
-        product_name: i.product_name,
-        product_sku: i.product_sku,
-        quantity: i.fulfilledQty > 0 ? i.fulfilledQty : i.quantity,
-        unitPrice: i.unitPrice,
-        taxPercent: i.taxPercent,
-      })),
-    );
+    const opt = soOptions.find(o => o.id === value);
+    if (!opt) return;
+    setCustomerId(opt.customerId);
+    void apiRequest<{ salesOrders: ApiSalesOrder[] }>(
+      `/api/sales-orders?q=${encodeURIComponent(opt.soNumber)}&page=1&pageSize=5`
+    ).then((res) => {
+      const matched = (res.salesOrders ?? []).find((o) => o.id === opt.id);
+      if (!matched) return;
+      setLines(
+        (matched.lines ?? []).map((i) => {
+          const p = productMap.get(i.productId);
+          return {
+            productId: i.productId,
+            product_name: p?.product_name ?? "",
+            product_sku: p?.product_sku ?? "",
+            quantity: i.invoicedQty > 0 ? i.invoicedQty : i.quantity,
+            unitPrice: i.unitPrice,
+            taxPercent: i.taxRate,
+          };
+        })
+      );
+    }).catch(() => {});
   };
 
   const updateLine = (index: number, patch: Partial<DraftLine>) =>
@@ -244,10 +312,11 @@ export default function Invoices() {
       toast({ title: t("invoices.selectCustomer", "Select a customer"), variant: "destructive" });
       return;
     }
-    const order = soId !== "none" ? salesOrders.find(o => o.id === soId) : undefined;
+    const order = soId !== "none" ? soOptions.find(o => o.id === soId) : undefined;
     const result = await createInvoice({
       customerId: customer.id,
       customerName: customer.displayName,
+      branchId: order?.branchId ?? effectiveBranchId,
       salesOrderId: order?.id,
       soNumber: order?.soNumber,
       invoiceDate,
@@ -274,7 +343,7 @@ export default function Invoices() {
 
   const recordPaymentAction = useIdempotentAction(async (confirmDuplicate: boolean = false) => {
     if (!payFor) return;
-    const res = await recordInvoicePayment(payFor.id, Number(payAmount), confirmDuplicate);
+    const res = await recordInvoicePayment(payFor.id, Number(payAmount), confirmDuplicate, payFor.customerId);
     if (res.ok === false) {
       if (res.duplicateWarning) {
         setDuplicatePaymentWarning(res.duplicateWarning);
@@ -297,10 +366,10 @@ export default function Invoices() {
       return res;
     });
 
-  const outstanding = invoices
+  const outstanding = paginatedInvoices
     .filter(i => i.status !== "Draft" && i.status !== "Cancelled")
     .reduce((s, i) => s + invoiceBalance(i), 0);
-  const overdueCount = invoices.filter(i => i.status === "Overdue").length;
+  const overdueCount = paginatedInvoices.filter(i => i.status === "Overdue").length;
 
   return (
     <div className="space-y-6">
@@ -315,7 +384,7 @@ export default function Invoices() {
           </p>
         </div>
         {canCreate && (
-          <Button onClick={() => setDialogOpen(true)} disabled={customers.length === 0}>
+          <Button onClick={() => setDialogOpen(true)}>
             <Plus className="me-2 h-4 w-4" />
             {t("invoices.new", "New Invoice")}
           </Button>
@@ -324,7 +393,7 @@ export default function Invoices() {
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>
-          <CardHeader className="pb-2"><CardDescription>{t("invoices.count", "Invoices")}</CardDescription><CardTitle className="text-2xl">{invoices.length}</CardTitle></CardHeader>
+          <CardHeader className="pb-2"><CardDescription>{t("invoices.count", "Invoices")}</CardDescription><CardTitle className="text-2xl">{invoicesPage?.pageInfo?.total ?? paginatedInvoices.length}</CardTitle></CardHeader>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardDescription>{t("invoices.outstanding", "Outstanding")}</CardDescription><CardTitle className="text-2xl">{fmt(outstanding, "USD")}</CardTitle></CardHeader>
@@ -337,7 +406,7 @@ export default function Invoices() {
       <Card>
         <CardHeader>
           <CardTitle>
-            {t("nav.sales.invoices")} ({invoicesPage?.pageInfo?.total ?? invoices.length})
+            {t("nav.sales.invoices")} ({invoicesPage?.pageInfo?.total ?? paginatedInvoices.length})
           </CardTitle>
         </CardHeader>
         <CardContent>

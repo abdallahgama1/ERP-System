@@ -44,7 +44,7 @@ const Products = () => {
   const { t } = useTranslation();
   const { settings } = useSettings();
   const { can } = usePermissions();
-  const { products, addProduct, updateProduct, deleteProduct, getAvailableQuantity, getAssignedQuantity, branchProducts, branches } = useInventoryScope({ products: true });
+  const { addProduct, updateProduct, deleteProduct, branches } = useInventoryScope();
   const [searchTerm, setSearchTerm] = useState("");
   const [page, setPage] = useState(1);
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
@@ -58,6 +58,30 @@ const Products = () => {
   const canCreate = can("products", "create");
   const canEdit = can("products", "edit");
   const canDelete = can("products", "delete");
+
+  const { data: productsPage } = useProductsPageQuery({
+    page,
+    pageSize: 25,
+    q: searchTerm,
+  });
+
+  const branchProducts = useMemo(
+    () =>
+      (productsPage?.branchProducts ?? []).map((bp) => ({
+        productId: bp.productId,
+        branchId: bp.branchId,
+        product_name: bp.productName,
+        product_sku: bp.productSku,
+        quantity: bp.quantity,
+        avgCost: bp.avgCost,
+        sellingPrice: bp.sellingPrice,
+        costPrice: bp.avgCost || bp.costPrice,
+      })),
+    [productsPage]
+  );
+
+  const getAssignedQuantity = (productId: string) =>
+    branchProducts.filter((bp) => bp.productId === productId).reduce((sum, bp) => sum + bp.quantity, 0);
 
   const getBranchAssignments = (productId: string) => {
     return branchProducts
@@ -117,12 +141,6 @@ const Products = () => {
     etaUnitType: "EA",
   });
 
-  const { data: productsPage } = useProductsPageQuery({
-    page,
-    pageSize: 25,
-    q: searchTerm,
-  });
-
   const filteredProducts = useMemo<Product[]>(
     () =>
       (productsPage?.products ?? []).map((p) => ({
@@ -149,6 +167,13 @@ const Products = () => {
       })),
     [productsPage]
   );
+
+  const products = filteredProducts;
+  const getAvailableQuantity = (productId: string) => {
+    const prod = filteredProducts.find((p) => p.productId === productId);
+    if (!prod) return 0;
+    return Math.max(0, prod.quantity - getAssignedQuantity(productId));
+  };
 
   const resetForm = () => {
     setFormData({

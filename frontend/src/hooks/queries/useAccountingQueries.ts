@@ -22,10 +22,14 @@ import type {
 } from "@erp/shared";
 import type { z } from "zod";
 import { useAuth } from "@/contexts/AuthContext";
+import { useBranchSettled } from "@/contexts/BranchContext";
 import { usePermissions } from "@/contexts/PermissionsContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { apiRequest } from "@/lib/api-client";
 import { erpQueryKeys } from "./queryKeys";
+
+/** Reference accounting tables (CoA, cost centers, GL mappings, fiscal years, currencies, tax codes) rarely change mid-session and are explicitly invalidated on every accounting mutation. */
+export const ACCOUNTING_REFERENCE_STALE_TIME = 5 * 60_000;
 
 export interface ChartAccountDto {
   id: string;
@@ -228,6 +232,7 @@ export function useAccountsQuery(enabled = true) {
     queryKey: erpQueryKeys.accounting.accounts(),
     queryFn: () => apiRequest<{ accounts: ChartAccountDto[] }>("/api/accounting/accounts"),
     select: (data) => data.accounts,
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled:
       Boolean(user) &&
       enabled &&
@@ -248,6 +253,7 @@ export function useCostCentersQuery(activeOnly = false, enabled = true) {
         `/api/accounting/cost-centers${activeOnly ? "?activeOnly=true" : ""}`
       ),
     select: (data) => data.costCenters,
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled: Boolean(user) && enabled,
   });
 }
@@ -284,6 +290,7 @@ export function useGlMappingsQuery(enabled = true) {
     queryKey: erpQueryKeys.accounting.mappings(),
     queryFn: () => apiRequest<{ mappings: GlMappingDto[] }>("/api/accounting/mappings"),
     select: (data) => data.mappings,
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled: Boolean(user) && enabled && can("accounting", "view"),
   });
 }
@@ -317,6 +324,7 @@ export interface JournalEntriesPageParams extends ReportFilterParams {
 export function useJournalEntriesPageQuery(filters?: JournalEntriesPageParams, enabled = true) {
   const { user } = useAuth();
   const { can } = usePermissions();
+  const isBranchSettled = useBranchSettled();
   const page = filters?.page ?? 1;
   const pageSize = filters?.pageSize ?? 50;
   const params = {
@@ -335,7 +343,7 @@ export function useJournalEntriesPageQuery(filters?: JournalEntriesPageParams, e
         `/api/accounting/journal-entries${toQueryString(params)}`
       ),
     placeholderData: keepPreviousData,
-    enabled: Boolean(user) && enabled && can("accounting", "view"),
+    enabled: Boolean(user) && isBranchSettled && enabled && can("accounting", "view"),
   });
 }
 
@@ -346,6 +354,7 @@ export function useFiscalYearsQuery(enabled = true) {
     queryKey: erpQueryKeys.accounting.fiscalYears(),
     queryFn: () => apiRequest<{ fiscalYears: FiscalYearDto[] }>("/api/accounting/fiscal-years"),
     select: (data) => data.fiscalYears,
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled: Boolean(user) && enabled && can("accounting", "view"),
   });
 }
@@ -517,6 +526,7 @@ export function useTaxCodesQuery(enabled = true) {
     queryKey: erpQueryKeys.accounting.taxCodes(),
     queryFn: () => apiRequest<{ taxCodes: TaxCodeDto[] }>("/api/tax-codes"),
     select: (data) => data.taxCodes,
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled: Boolean(user) && enabled,
   });
 }
@@ -527,6 +537,7 @@ export function useCurrenciesQuery(enabled = true) {
     queryKey: erpQueryKeys.accounting.currencies(),
     queryFn: () =>
       apiRequest<{ currencies: CurrencyDto[]; exchangeRates: ExchangeRateDto[] }>("/api/currencies"),
+    staleTime: ACCOUNTING_REFERENCE_STALE_TIME,
     enabled: Boolean(user) && enabled,
   });
 }
