@@ -1,0 +1,20 @@
+CREATE INDEX "bank_stmt_lines_company_treasury_date_created_idx" ON "bank_statement_lines" USING btree ("company_id","treasury_account_id","line_date","created_at");--> statement-breakpoint
+CREATE INDEX "branch_products_company_product_idx" ON "branch_products" USING btree ("company_id","product_id");--> statement-breakpoint
+CREATE INDEX "expense_claims_company_date_created_idx" ON "expense_claims" USING btree ("company_id","claim_date","created_at");--> statement-breakpoint
+CREATE INDEX "expense_claims_company_branch_date_created_idx" ON "expense_claims" USING btree ("company_id","branch_id","claim_date","created_at");--> statement-breakpoint
+CREATE INDEX "journal_entries_company_branch_date_created_id_idx" ON "journal_entries" USING btree ("company_id","branch_id","entry_date","created_at","id");--> statement-breakpoint
+CREATE INDEX "journal_lines_entry_account_amounts_idx" ON "journal_lines" USING btree ("entry_id","account_id","debit_base","credit_base");--> statement-breakpoint
+CREATE INDEX "journal_lines_account_entry_idx" ON "journal_lines" USING btree ("account_id","entry_id");--> statement-breakpoint
+CREATE INDEX "notifications_company_created_id_idx" ON "notifications" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "payments_made_company_created_id_idx" ON "payments_made" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "payments_made_company_branch_created_id_idx" ON "payments_made" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "purchase_orders_company_created_id_idx" ON "purchase_orders" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "purchase_orders_company_branch_created_id_idx" ON "purchase_orders" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "received_payments_company_created_id_idx" ON "received_payments" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "received_payments_company_branch_created_id_idx" ON "received_payments" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "sales_invoices_company_branch_created_id_idx" ON "sales_invoices" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "sales_orders_company_created_id_idx" ON "sales_orders" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "sales_orders_company_branch_created_id_idx" ON "sales_orders" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "stock_movements_company_branch_created_id_idx" ON "stock_movements" USING btree ("company_id","branch_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "vendor_bills_company_created_id_idx" ON "vendor_bills" USING btree ("company_id","created_at","id");--> statement-breakpoint
+CREATE INDEX "vendor_bills_company_branch_created_id_idx" ON "vendor_bills" USING btree ("company_id","branch_id","created_at","id");

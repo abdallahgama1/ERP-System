@@ -36,19 +36,35 @@ import {
   type StockChangeInput,
 } from "./stock-locks.ts";
 
-export async function listReceivedPayments(db: AppDatabase, actor: RequestActor) {
+export async function listReceivedPayments(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: { branchId?: string; page?: string | number; pageSize?: string | number; limit?: string | number }
+) {
   const companyId = actorCompanyId(actor);
-  const scopeCond = buildBranchScopeCondition(receivedPayments.branchId, actor, undefined, true);
+  const requestedBranchId =
+    rawQuery?.branchId && rawQuery.branchId !== "all" ? String(rawQuery.branchId).trim() : undefined;
+  if (requestedBranchId) {
+    assertBranchAccess(actor, requestedBranchId);
+  }
+  const scopeCond = buildBranchScopeCondition(receivedPayments.branchId, actor, requestedBranchId, true);
   if (scopeCond === "EMPTY") return [];
 
   const companyCond = eq(receivedPayments.companyId, companyId);
   const whereClause = scopeCond ? and(companyCond, scopeCond) : companyCond;
 
+  const pageSizeRaw = Number(rawQuery?.pageSize ?? rawQuery?.limit ?? 500);
+  const limit = Number.isFinite(pageSizeRaw) && pageSizeRaw > 0 ? Math.min(Math.trunc(pageSizeRaw), 500) : 500;
+  const pageRaw = Number(rawQuery?.page ?? 1);
+  const page = Number.isFinite(pageRaw) && pageRaw > 0 ? Math.trunc(pageRaw) : 1;
+
   const list = await db
     .select()
     .from(receivedPayments)
     .where(whereClause)
-    .orderBy(desc(receivedPayments.createdAt));
+    .orderBy(desc(receivedPayments.createdAt), desc(receivedPayments.id))
+    .limit(limit)
+    .offset((page - 1) * limit);
   if (list.length === 0) return [];
 
   const allocs = await db

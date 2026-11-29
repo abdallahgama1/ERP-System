@@ -113,6 +113,13 @@
       "when": 1795900000000,
       "tag": "0015_seed_accounting_defaults",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1795901263433,
+      "tag": "0016_add_scale_composite_indexes",
+      "breakpoints": true
     }
   ]
 }

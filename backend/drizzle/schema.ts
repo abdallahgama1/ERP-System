@@ -433,6 +433,7 @@ export const notifications = pgTable(
     index("notifications_created_idx").on(t.createdAt),
     index("notifications_user_idx").on(t.userId),
     index("notifications_company_created_idx").on(t.companyId, t.createdAt),
+    index("notifications_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
   ]
 );
 
@@ -822,6 +823,7 @@ export const branchProducts = pgTable(
     uniqueIndex("branch_products_branch_product_uq").on(t.branchId, t.productId),
     index("branch_products_product_idx").on(t.productId),
     index("branch_products_company_idx").on(t.companyId),
+    index("branch_products_company_product_idx").on(t.companyId, t.productId),
   ]
 );
 
@@ -929,6 +931,7 @@ export const stockMovements = pgTable(
     index("stock_movements_created_id_idx").on(t.createdAt, t.id),
     index("stock_movements_branch_created_id_idx").on(t.branchId, t.createdAt, t.id),
     index("stock_movements_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("stock_movements_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1180,6 +1183,8 @@ export const purchaseOrders = pgTable(
     index("purchase_orders_branch_idx").on(t.branchId),
     index("purchase_orders_branch_created_id_idx").on(t.branchId, t.createdAt, t.id),
     index("purchase_orders_created_id_idx").on(t.createdAt, t.id),
+    index("purchase_orders_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("purchase_orders_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1293,6 +1298,8 @@ export const vendorBills = pgTable(
     index("vendor_bills_company_source_idx").on(t.companyId, t.source),
     index("vendor_bills_branch_created_id_idx").on(t.branchId, t.createdAt, t.id),
     index("vendor_bills_created_id_idx").on(t.createdAt, t.id),
+    index("vendor_bills_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("vendor_bills_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1344,6 +1351,8 @@ export const paymentsMade = pgTable(
   (t) => [
     uniqueIndex("payments_made_company_num_uq").on(t.companyId, t.paymentNumber),
     index("payments_made_vendor_idx").on(t.vendorId),
+    index("payments_made_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("payments_made_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1457,6 +1466,8 @@ export const salesOrders = pgTable(
     index("sales_orders_branch_idx").on(t.branchId),
     index("sales_orders_branch_created_id_idx").on(t.branchId, t.createdAt, t.id),
     index("sales_orders_created_id_idx").on(t.createdAt, t.id),
+    index("sales_orders_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("sales_orders_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1542,6 +1553,7 @@ export const salesInvoices = pgTable(
     index("sales_invoices_status_date_id_idx").on(t.status, t.invoiceDate, t.id),
     index("sales_invoices_created_id_idx").on(t.createdAt, t.id),
     index("sales_invoices_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("sales_invoices_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
     index("sales_invoices_pos_shift_date_id_idx").on(t.posShiftId, t.invoiceDate, t.id),
     uniqueIndex("sales_invoices_pos_terminal_offline_tx_uq").on(t.posTerminalId, t.offlineClientTxId),
   ]
@@ -1597,6 +1609,8 @@ export const receivedPayments = pgTable(
   (t) => [
     uniqueIndex("received_payments_company_num_uq").on(t.companyId, t.paymentNumber),
     index("received_payments_customer_idx").on(t.customerId),
+    index("received_payments_company_created_id_idx").on(t.companyId, t.createdAt, t.id),
+    index("received_payments_company_branch_created_id_idx").on(t.companyId, t.branchId, t.createdAt, t.id),
   ]
 );
 
@@ -1772,6 +1786,7 @@ export const journalEntries = pgTable(
     index("journal_entries_date_created_id_idx").on(t.entryDate, t.createdAt, t.id),
     index("journal_entries_branch_date_created_id_idx").on(t.branchId, t.entryDate, t.createdAt, t.id),
     index("journal_entries_company_date_id_idx").on(t.companyId, t.entryDate, t.createdAt, t.id),
+    index("journal_entries_company_branch_date_created_id_idx").on(t.companyId, t.branchId, t.entryDate, t.createdAt, t.id),
   ]
 );
 
@@ -1823,6 +1838,8 @@ export const journalLines = pgTable(
     index("journal_lines_entry_idx").on(t.entryId),
     index("journal_lines_account_idx").on(t.accountId),
     index("journal_lines_cost_center_idx").on(t.costCenterId),
+    index("journal_lines_entry_account_amounts_idx").on(t.entryId, t.accountId, t.debitBase, t.creditBase),
+    index("journal_lines_account_entry_idx").on(t.accountId, t.entryId),
   ]
 );
 
@@ -2471,6 +2488,7 @@ export const bankStatementLines = pgTable(
       .on(t.matchedJournalLineId)
       .where(sql`${t.matchedJournalLineId} IS NOT NULL`),
     index("bank_stmt_lines_treasury_status_idx").on(t.treasuryAccountId, t.status, t.lineDate),
+    index("bank_stmt_lines_company_treasury_date_created_idx").on(t.companyId, t.treasuryAccountId, t.lineDate, t.createdAt),
   ]
 );
 
@@ -2521,6 +2539,8 @@ export const expenseClaims = pgTable(
   (t) => [
     uniqueIndex("expense_claims_company_num_uq").on(t.companyId, t.claimNumber),
     index("expense_claims_company_status_date_idx").on(t.companyId, t.status, t.claimDate),
+    index("expense_claims_company_date_created_idx").on(t.companyId, t.claimDate, t.createdAt),
+    index("expense_claims_company_branch_date_created_idx").on(t.companyId, t.branchId, t.claimDate, t.createdAt),
   ]
 );
 

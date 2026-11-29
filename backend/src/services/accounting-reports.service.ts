@@ -20,14 +20,10 @@ import {
   fixedAssets,
   journalEntries,
   journalLines,
-  paymentMadeAllocations,
-  paymentsMade,
   posReturnLines,
   posReturns,
   purchaseReturnLines,
   purchaseReturns,
-  receivedPaymentAllocations,
-  receivedPayments,
   salesInvoiceLines,
   salesInvoices,
   salesReturnLines,
@@ -609,69 +605,73 @@ export async function getVatReturnSummary(
   if (fromDt) expConds.push(gte(expenseClaims.claimDate, fromDt));
   if (toDt) expConds.push(lte(expenseClaims.claimDate, toDt));
 
-  const [invRows, sretRows, posRetRows, billRows, pretRows, expRows, tb] = await Promise.all([
+  const [invAgg, sretAgg, posRetAgg, billAgg, pretAgg, expAgg, tb] = await Promise.all([
     db
       .select({
-        docId: salesInvoices.id,
-        fxRate: salesInvoices.fxRate,
-        taxRate: salesInvoiceLines.taxRate,
-        taxAmount: salesInvoiceLines.taxAmount,
-        lineTotal: salesInvoiceLines.lineTotal,
+        taxRate: sql<string>`round(${salesInvoiceLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum((${salesInvoiceLines.lineTotal} - ${salesInvoiceLines.taxAmount}) * coalesce(nullif(${salesInvoices.fxRate}, 0), 1)), 0)`,
+        vat: sql<string>`coalesce(sum(${salesInvoiceLines.taxAmount} * coalesce(nullif(${salesInvoices.fxRate}, 0), 1)), 0)`,
+        docCount: sql<number>`count(distinct ${salesInvoices.id})::int`,
       })
       .from(salesInvoiceLines)
       .innerJoin(salesInvoices, eq(salesInvoices.id, salesInvoiceLines.invoiceId))
-      .where(and(...invConds)),
+      .where(and(...invConds))
+      .groupBy(sql`round(${salesInvoiceLines.taxRate}::numeric, 2)`),
     db
       .select({
-        docId: salesReturns.id,
-        taxRate: salesReturnLines.taxRate,
-        taxAmount: salesReturnLines.taxAmount,
-        lineTotal: salesReturnLines.lineTotal,
+        taxRate: sql<string>`round(${salesReturnLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum(${salesReturnLines.lineTotal} - ${salesReturnLines.taxAmount}), 0)`,
+        vat: sql<string>`coalesce(sum(${salesReturnLines.taxAmount}), 0)`,
+        docCount: sql<number>`count(distinct ${salesReturns.id})::int`,
       })
       .from(salesReturnLines)
       .innerJoin(salesReturns, eq(salesReturns.id, salesReturnLines.returnId))
-      .where(and(...sretConds)),
+      .where(and(...sretConds))
+      .groupBy(sql`round(${salesReturnLines.taxRate}::numeric, 2)`),
     db
       .select({
-        docId: posReturns.id,
-        taxRate: posReturnLines.taxRate,
-        taxAmount: posReturnLines.taxAmount,
-        lineTotal: posReturnLines.lineTotal,
+        taxRate: sql<string>`round(${posReturnLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum(${posReturnLines.lineTotal} - ${posReturnLines.taxAmount}), 0)`,
+        vat: sql<string>`coalesce(sum(${posReturnLines.taxAmount}), 0)`,
+        docCount: sql<number>`count(distinct ${posReturns.id})::int`,
       })
       .from(posReturnLines)
       .innerJoin(posReturns, eq(posReturns.id, posReturnLines.posReturnId))
-      .where(and(...posRetConds)),
+      .where(and(...posRetConds))
+      .groupBy(sql`round(${posReturnLines.taxRate}::numeric, 2)`),
     db
       .select({
-        docId: vendorBills.id,
-        fxRate: vendorBills.fxRate,
-        taxRate: vendorBillLines.taxRate,
-        taxAmount: vendorBillLines.taxAmount,
-        lineTotal: vendorBillLines.lineTotal,
+        taxRate: sql<string>`round(${vendorBillLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum((${vendorBillLines.lineTotal} - ${vendorBillLines.taxAmount}) * coalesce(nullif(${vendorBills.fxRate}, 0), 1)), 0)`,
+        vat: sql<string>`coalesce(sum(${vendorBillLines.taxAmount} * coalesce(nullif(${vendorBills.fxRate}, 0), 1)), 0)`,
+        docCount: sql<number>`count(distinct ${vendorBills.id})::int`,
       })
       .from(vendorBillLines)
       .innerJoin(vendorBills, eq(vendorBills.id, vendorBillLines.billId))
-      .where(and(...billConds)),
+      .where(and(...billConds))
+      .groupBy(sql`round(${vendorBillLines.taxRate}::numeric, 2)`),
     db
       .select({
-        docId: purchaseReturns.id,
-        taxRate: purchaseReturnLines.taxRate,
-        taxAmount: purchaseReturnLines.taxAmount,
-        lineTotal: purchaseReturnLines.lineTotal,
+        taxRate: sql<string>`round(${purchaseReturnLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum(${purchaseReturnLines.lineTotal} - ${purchaseReturnLines.taxAmount}), 0)`,
+        vat: sql<string>`coalesce(sum(${purchaseReturnLines.taxAmount}), 0)`,
+        docCount: sql<number>`count(distinct ${purchaseReturns.id})::int`,
       })
       .from(purchaseReturnLines)
       .innerJoin(purchaseReturns, eq(purchaseReturns.id, purchaseReturnLines.returnId))
-      .where(and(...pretConds)),
+      .where(and(...pretConds))
+      .groupBy(sql`round(${purchaseReturnLines.taxRate}::numeric, 2)`),
     db
       .select({
-        docId: expenseClaims.id,
-        taxRate: expenseClaimLines.taxRate,
-        netAmount: expenseClaimLines.netAmount,
-        taxAmount: expenseClaimLines.taxAmount,
+        taxRate: sql<string>`round(${expenseClaimLines.taxRate}::numeric, 2)`,
+        taxable: sql<string>`coalesce(sum(${expenseClaimLines.netAmount}), 0)`,
+        vat: sql<string>`coalesce(sum(${expenseClaimLines.taxAmount}), 0)`,
+        docCount: sql<number>`count(distinct ${expenseClaims.id})::int`,
       })
       .from(expenseClaimLines)
       .innerJoin(expenseClaims, eq(expenseClaims.id, expenseClaimLines.claimId))
-      .where(and(...expConds)),
+      .where(and(...expConds))
+      .groupBy(sql`round(${expenseClaimLines.taxRate}::numeric, 2)`),
     getTrialBalance(
       db,
       actor,
@@ -685,57 +685,45 @@ export async function getVatReturnSummary(
     ),
   ]);
 
-  const outputMap = new Map<number, { taxable: number; vat: number; docs: Set<string> }>();
+  const outputMap = new Map<number, { taxable: number; vat: number; docCount: number }>();
   const addBucket = (
-    map: Map<number, { taxable: number; vat: number; docs: Set<string> }>,
+    map: Map<number, { taxable: number; vat: number; docCount: number }>,
     rate: number,
     taxableDelta: number,
     vatDelta: number,
-    docId: string
+    docCountDelta: number
   ) => {
     const key = roundCurrency(rate, 2);
-    const cur = map.get(key) ?? { taxable: 0, vat: 0, docs: new Set<string>() };
+    const cur = map.get(key) ?? { taxable: 0, vat: 0, docCount: 0 };
     cur.taxable = roundCurrency(cur.taxable + taxableDelta, 4);
     cur.vat = roundCurrency(cur.vat + vatDelta, 4);
-    cur.docs.add(docId);
+    cur.docCount += docCountDelta;
     map.set(key, cur);
   };
 
-  for (const r of invRows) {
-    const fx = num(r.fxRate) || 1;
-    const vat = num(r.taxAmount) * fx;
-    const taxable = (num(r.lineTotal) - num(r.taxAmount)) * fx;
-    addBucket(outputMap, num(r.taxRate), taxable, vat, r.docId);
+  for (const r of invAgg) {
+    addBucket(outputMap, num(r.taxRate), num(r.taxable), num(r.vat), r.docCount);
   }
-  for (const r of sretRows) {
-    const vat = num(r.taxAmount);
-    const taxable = num(r.lineTotal) - vat;
-    addBucket(outputMap, num(r.taxRate), -taxable, -vat, r.docId);
+  for (const r of sretAgg) {
+    addBucket(outputMap, num(r.taxRate), -num(r.taxable), -num(r.vat), r.docCount);
   }
-  for (const r of posRetRows) {
-    const vat = num(r.taxAmount);
-    const taxable = num(r.lineTotal) - vat;
-    addBucket(outputMap, num(r.taxRate), -taxable, -vat, r.docId);
+  for (const r of posRetAgg) {
+    addBucket(outputMap, num(r.taxRate), -num(r.taxable), -num(r.vat), r.docCount);
   }
 
-  const inputMap = new Map<number, { taxable: number; vat: number; docs: Set<string> }>();
-  for (const r of billRows) {
-    const fx = num(r.fxRate) || 1;
-    const vat = num(r.taxAmount) * fx;
-    const taxable = (num(r.lineTotal) - num(r.taxAmount)) * fx;
-    addBucket(inputMap, num(r.taxRate), taxable, vat, r.docId);
+  const inputMap = new Map<number, { taxable: number; vat: number; docCount: number }>();
+  for (const r of billAgg) {
+    addBucket(inputMap, num(r.taxRate), num(r.taxable), num(r.vat), r.docCount);
   }
-  for (const r of pretRows) {
-    const vat = num(r.taxAmount);
-    const taxable = num(r.lineTotal) - vat;
-    addBucket(inputMap, num(r.taxRate), -taxable, -vat, r.docId);
+  for (const r of pretAgg) {
+    addBucket(inputMap, num(r.taxRate), -num(r.taxable), -num(r.vat), r.docCount);
   }
-  for (const r of expRows) {
-    addBucket(inputMap, num(r.taxRate), num(r.netAmount), num(r.taxAmount), r.docId);
+  for (const r of expAgg) {
+    addBucket(inputMap, num(r.taxRate), num(r.taxable), num(r.vat), r.docCount);
   }
 
   const toSortedArray = (
-    map: Map<number, { taxable: number; vat: number; docs: Set<string> }>
+    map: Map<number, { taxable: number; vat: number; docCount: number }>
   ): VatReturnRateBucketDto[] =>
     Array.from(map.entries())
       .sort((a, b) => b[0] - a[0])
@@ -743,7 +731,7 @@ export async function getVatReturnSummary(
         taxRate,
         taxableAmount: v.taxable,
         vatAmount: v.vat,
-        documentCount: v.docs.size,
+        documentCount: v.docCount,
       }));
 
   const outputSales = toSortedArray(outputMap);
@@ -919,16 +907,14 @@ export async function getSubledgerReconciliation(
   const [
     tb,
     vat,
-    invRows,
-    sretRows,
-    rpRows,
-    rpAllocRows,
-    billRows,
-    pretRows,
-    pmRows,
-    pmAllocRows,
-    bpRows,
-    faRows,
+    invAgg,
+    sretAgg,
+    unallocRpAgg,
+    billAgg,
+    pretAgg,
+    unallocPmAgg,
+    bpAgg,
+    faAgg,
     treasuryRows,
     stmtRows,
   ] = await Promise.all([
@@ -936,11 +922,7 @@ export async function getSubledgerReconciliation(
     getVatReturnSummary(db, actor, { toDate: filter.asOfDate, branchId: filter.branchId }, sharedCtx),
     db
       .select({
-        totalAmount: salesInvoices.totalAmount,
-        paidAmount: salesInvoices.paidAmount,
-        creditAppliedAmount: salesInvoices.creditAppliedAmount,
-        retainerAppliedAmount: salesInvoices.retainerAppliedAmount,
-        fxRate: salesInvoices.fxRate,
+        openInvBase: sql<string>`coalesce(sum(greatest(0, ${salesInvoices.totalAmount} - ${salesInvoices.paidAmount} - ${salesInvoices.creditAppliedAmount} - ${salesInvoices.retainerAppliedAmount}) * coalesce(nullif(${salesInvoices.fxRate}, 0), 1)), 0)`,
       })
       .from(salesInvoices)
       .where(
@@ -953,8 +935,7 @@ export async function getSubledgerReconciliation(
       ),
     db
       .select({
-        totalAmount: salesReturns.totalAmount,
-        appliedAmount: salesReturns.appliedAmount,
+        unappliedCreditNotes: sql<string>`coalesce(sum(greatest(0, ${salesReturns.totalAmount} - ${salesReturns.appliedAmount})), 0)`,
       })
       .from(salesReturns)
       .where(
@@ -964,26 +945,19 @@ export async function getSubledgerReconciliation(
           ...(filter.branchId ? [eq(salesReturns.branchId, filter.branchId)] : [])
         )
       ),
+    db.execute<{ total: string }>(sql`
+      SELECT coalesce(sum(greatest(0, rp.amount - coalesce(a.allocated, 0)) * coalesce(nullif(rp.fx_rate, 0), 1)), 0)::text AS total
+      FROM received_payments rp
+      LEFT JOIN (
+        SELECT payment_id, sum(amount) AS allocated
+        FROM received_payment_allocations
+        GROUP BY payment_id
+      ) a ON a.payment_id = rp.id
+      WHERE rp.company_id = ${companyId}::uuid AND rp.status <> 'Voided'
+    `),
     db
       .select({
-        id: receivedPayments.id,
-        amount: receivedPayments.amount,
-        fxRate: receivedPayments.fxRate,
-      })
-      .from(receivedPayments)
-      .where(and(eq(receivedPayments.companyId, companyId), ne(receivedPayments.status, "Voided"))),
-    db
-      .select({
-        paymentId: receivedPaymentAllocations.paymentId,
-        allocated: sql<string>`coalesce(sum(${receivedPaymentAllocations.amount}), 0)`,
-      })
-      .from(receivedPaymentAllocations)
-      .groupBy(receivedPaymentAllocations.paymentId),
-    db
-      .select({
-        totalAmount: vendorBills.totalAmount,
-        paidAmount: vendorBills.paidAmount,
-        fxRate: vendorBills.fxRate,
+        openBillsBase: sql<string>`coalesce(sum(greatest(0, ${vendorBills.totalAmount} - ${vendorBills.paidAmount}) * coalesce(nullif(${vendorBills.fxRate}, 0), 1)), 0)`,
       })
       .from(vendorBills)
       .where(
@@ -995,8 +969,7 @@ export async function getSubledgerReconciliation(
       ),
     db
       .select({
-        totalAmount: purchaseReturns.totalAmount,
-        billId: purchaseReturns.billId,
+        billedPurchaseReturns: sql<string>`coalesce(sum(case when ${purchaseReturns.billId} is not null then ${purchaseReturns.totalAmount} else 0 end), 0)`,
       })
       .from(purchaseReturns)
       .where(
@@ -1006,25 +979,19 @@ export async function getSubledgerReconciliation(
           ...(filter.branchId ? [eq(purchaseReturns.branchId, filter.branchId)] : [])
         )
       ),
+    db.execute<{ total: string }>(sql`
+      SELECT coalesce(sum(greatest(0, pm.amount - coalesce(a.allocated, 0)) * coalesce(nullif(pm.fx_rate, 0), 1)), 0)::text AS total
+      FROM payments_made pm
+      LEFT JOIN (
+        SELECT payment_id, sum(amount) AS allocated
+        FROM payment_made_allocations
+        GROUP BY payment_id
+      ) a ON a.payment_id = pm.id
+      WHERE pm.company_id = ${companyId}::uuid AND pm.status <> 'Voided'
+    `),
     db
       .select({
-        id: paymentsMade.id,
-        amount: paymentsMade.amount,
-        fxRate: paymentsMade.fxRate,
-      })
-      .from(paymentsMade)
-      .where(and(eq(paymentsMade.companyId, companyId), ne(paymentsMade.status, "Voided"))),
-    db
-      .select({
-        paymentId: paymentMadeAllocations.paymentId,
-        allocated: sql<string>`coalesce(sum(${paymentMadeAllocations.amount}), 0)`,
-      })
-      .from(paymentMadeAllocations)
-      .groupBy(paymentMadeAllocations.paymentId),
-    db
-      .select({
-        qtyOnHand: branchProducts.qtyOnHand,
-        avgCost: branchProducts.avgCost,
+        invSubledger: sql<string>`coalesce(sum(${branchProducts.qtyOnHand} * ${branchProducts.avgCost}), 0)`,
       })
       .from(branchProducts)
       .where(
@@ -1035,9 +1002,8 @@ export async function getSubledgerReconciliation(
       ),
     db
       .select({
-        acquisitionCost: fixedAssets.acquisitionCost,
-        accumulatedDepreciation: fixedAssets.accumulatedDepreciation,
-        status: fixedAssets.status,
+        faCostSubledger: sql<string>`coalesce(sum(${fixedAssets.acquisitionCost}), 0)`,
+        faAccumSubledger: sql<string>`coalesce(sum(${fixedAssets.accumulatedDepreciation}), 0)`,
       })
       .from(fixedAssets)
       .where(
@@ -1083,49 +1049,23 @@ export async function getSubledgerReconciliation(
   };
 
   // 1. AR Subledger vs GL 1100
-  const rpAllocByPay = new Map(rpAllocRows.map((r) => [r.paymentId, num(r.allocated)]));
-  const openInvBase = invRows.reduce((sum, inv) => {
-    const open = Math.max(
-      0,
-      num(inv.totalAmount) - num(inv.paidAmount) - num(inv.creditAppliedAmount) - num(inv.retainerAppliedAmount)
-    );
-    return roundCurrency(sum + open * (num(inv.fxRate) || 1), 4);
-  }, 0);
-  const unappliedCreditNotes = sretRows.reduce(
-    (sum, r) => roundCurrency(sum + Math.max(0, num(r.totalAmount) - num(r.appliedAmount)), 4),
-    0
-  );
-  const unallocatedCustomerPayments = rpRows.reduce((sum, rp) => {
-    const unalloc = Math.max(0, num(rp.amount) - (rpAllocByPay.get(rp.id) ?? 0));
-    return roundCurrency(sum + unalloc * (num(rp.fxRate) || 1), 4);
-  }, 0);
+  const openInvBase = roundCurrency(num(invAgg[0]?.openInvBase), 4);
+  const unappliedCreditNotes = roundCurrency(num(sretAgg[0]?.unappliedCreditNotes), 4);
+  const unallocatedCustomerPayments = roundCurrency(num(unallocRpAgg[0]?.total), 4);
   const arSubledger = roundCurrency(openInvBase - unappliedCreditNotes - unallocatedCustomerPayments, 4);
   const arGl = glNetDebit(glMap.accounts_receivable);
   const arMeta = glMeta(glMap.accounts_receivable, "1100", "Accounts Receivable");
 
   // 2. AP Subledger vs GL 2000
-  const pmAllocByPay = new Map(pmAllocRows.map((r) => [r.paymentId, num(r.allocated)]));
-  const openBillsBase = billRows.reduce((sum, b) => {
-    const open = Math.max(0, num(b.totalAmount) - num(b.paidAmount));
-    return roundCurrency(sum + open * (num(b.fxRate) || 1), 4);
-  }, 0);
-  const billedPurchaseReturns = pretRows.reduce(
-    (sum, r) => (r.billId ? roundCurrency(sum + num(r.totalAmount), 4) : sum),
-    0
-  );
-  const unallocatedVendorPayments = pmRows.reduce((sum, pm) => {
-    const unalloc = Math.max(0, num(pm.amount) - (pmAllocByPay.get(pm.id) ?? 0));
-    return roundCurrency(sum + unalloc * (num(pm.fxRate) || 1), 4);
-  }, 0);
+  const openBillsBase = roundCurrency(num(billAgg[0]?.openBillsBase), 4);
+  const billedPurchaseReturns = roundCurrency(num(pretAgg[0]?.billedPurchaseReturns), 4);
+  const unallocatedVendorPayments = roundCurrency(num(unallocPmAgg[0]?.total), 4);
   const apSubledger = roundCurrency(openBillsBase - billedPurchaseReturns - unallocatedVendorPayments, 4);
   const apGl = glNetCredit(glMap.accounts_payable);
   const apMeta = glMeta(glMap.accounts_payable, "2000", "Accounts Payable");
 
   // 3. Inventory Valuation vs GL 1200
-  const invSubledger = bpRows.reduce(
-    (sum, bp) => roundCurrency(sum + num(bp.qtyOnHand) * num(bp.avgCost), 4),
-    0
-  );
+  const invSubledger = roundCurrency(num(bpAgg[0]?.invSubledger), 4);
   const invGl = glNetDebit(glMap.inventory_asset);
   const invMeta = glMeta(glMap.inventory_asset, "1200", "Inventory Asset");
 
@@ -1136,14 +1076,11 @@ export async function getSubledgerReconciliation(
   const inVatMeta = glMeta(glMap.input_vat, "1300", "Input VAT Recoverable");
 
   // 6. Fixed Assets Cost vs GL 1500 & Accum Dep vs GL 1510
-  const faCostSubledger = faRows.reduce((sum, a) => roundCurrency(sum + num(a.acquisitionCost), 4), 0);
+  const faCostSubledger = roundCurrency(num(faAgg[0]?.faCostSubledger), 4);
   const faCostGl = glNetDebit(glMap.fixed_assets_cost);
   const faCostMeta = glMeta(glMap.fixed_assets_cost, "1500", "Fixed Assets — Cost");
 
-  const faAccumSubledger = faRows.reduce(
-    (sum, a) => roundCurrency(sum + num(a.accumulatedDepreciation), 4),
-    0
-  );
+  const faAccumSubledger = roundCurrency(num(faAgg[0]?.faAccumSubledger), 4);
   const faAccumGl = glNetCredit(glMap.accumulated_depreciation);
   const faAccumMeta = glMeta(glMap.accumulated_depreciation, "1510", "Accumulated Depreciation");
 

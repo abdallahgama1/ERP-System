@@ -106,14 +106,26 @@ export async function listProducts(
     .limit(query.pageSize)
     .offset((query.page - 1) * query.pageSize);
 
+  const pageProdIds = prodRows.map((p) => p.id);
   let bpRows: Array<typeof branchProducts.$inferSelect> = [];
-  if (actor.role === "admin" || actor.branchScopeMode === "all") {
-    bpRows = await db.select().from(branchProducts).where(eq(branchProducts.companyId, companyId));
-  } else if (actor.branchIds.length > 0) {
+  if (pageProdIds.length > 0) {
+    const bpConds: SQL[] = [
+      eq(branchProducts.companyId, companyId),
+      inArray(branchProducts.productId, pageProdIds),
+    ];
+    if (query.branchId) {
+      bpConds.push(eq(branchProducts.branchId, query.branchId));
+    } else if (actor.role !== "admin" && actor.branchScopeMode !== "all") {
+      if (actor.branchIds.length === 0) {
+        bpConds.push(sql`false`);
+      } else {
+        bpConds.push(inArray(branchProducts.branchId, actor.branchIds));
+      }
+    }
     bpRows = await db
       .select()
       .from(branchProducts)
-      .where(and(eq(branchProducts.companyId, companyId), inArray(branchProducts.branchId, actor.branchIds)));
+      .where(and(...bpConds));
   }
 
   const totalQtyByProduct = new Map<string, number>();
@@ -122,16 +134,6 @@ export async function listProducts(
   }
 
   const prodMap = new Map(prodRows.map((p) => [p.id, p]));
-  const missingBpProdIds = [...new Set(bpRows.map((bp) => bp.productId).filter((id) => !prodMap.has(id)))];
-  if (missingBpProdIds.length > 0) {
-    const extraProds = await db
-      .select()
-      .from(products)
-      .where(and(eq(products.companyId, companyId), inArray(products.id, missingBpProdIds)));
-    for (const ep of extraProds) {
-      prodMap.set(ep.id, ep);
-    }
-  }
 
   const items = prodRows.map((p) => ({
     id: p.id,

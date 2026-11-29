@@ -181,7 +181,13 @@ export async function salesRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------------- Received Payments ----------------
   app.get("/api/received-payments", { preHandler: requirePermission("sales", "view") }, async (req) => {
-    return { payments: await listReceivedPayments(getDb(), req.authUser!) };
+    return {
+      payments: await listReceivedPayments(
+        getDb(),
+        req.authUser!,
+        req.query as { branchId?: string; page?: string; pageSize?: string; limit?: string }
+      ),
+    };
   });
 
   app.post("/api/received-payments", { preHandler: requirePermission("sales", "create") }, async (req, reply) => {
