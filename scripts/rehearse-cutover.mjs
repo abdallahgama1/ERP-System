@@ -50,6 +50,8 @@ let fixtureDir = path.resolve(repoRoot, "scripts/fixtures/cutover");
 let cutoverDate = "2026-01-01";
 let allowPnlAccounts = false;
 let currency = "EGP";
+let coaMode = "update"; // "update" (Path A: updateExisting=true on defaults) | "replace" (Path B: replace-default)
+let coaReason = "Cutover rehearsal replacing default chart with custom company numbering";
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
@@ -59,11 +61,20 @@ for (let i = 0; i < args.length; i++) {
     cutoverDate = args[++i];
   } else if (arg === "--currency" && args[i + 1]) {
     currency = args[++i].toUpperCase();
+  } else if (arg === "--coa-mode" && args[i + 1]) {
+    coaMode = args[++i].toLowerCase();
+  } else if (arg === "--coa-reason" && args[i + 1]) {
+    coaReason = args[++i];
   } else if (arg === "--allow-pnl") {
     allowPnlAccounts = true;
   } else if (!arg.startsWith("-")) {
     fixtureDir = path.resolve(process.cwd(), arg);
   }
+}
+
+if (coaMode !== "update" && coaMode !== "replace") {
+  console.error(`ERROR: --coa-mode must be 'update' or 'replace' (got '${coaMode}')`);
+  process.exit(1);
 }
 
 if (!fs.existsSync(fixtureDir) || !fs.statSync(fixtureDir).isDirectory()) {
@@ -254,9 +265,45 @@ async function main() {
         continue;
       }
 
+      if (step.kind === "chart_of_accounts" && coaMode === "replace") {
+        const dry = await injectJson(app, "POST", "/api/imports/chart_of_accounts/replace-default", adminHeaders, {
+          csv: file.content,
+          reason: coaReason,
+          dryRun: true,
+        });
+        if (!dry.valid) {
+          console.error(`  [FAIL] chart_of_accounts (replace-default) dry-run failed (${dry.errors.length} errors):`);
+          for (const e of dry.errors) {
+            console.error(`         Row ${e.row} [${e.column}]: ${e.message}`);
+          }
+          process.exitCode = 1;
+          return;
+        }
+
+        const committed = await injectJson(
+          app,
+          "POST",
+          "/api/imports/chart_of_accounts/replace-default",
+          adminHeaders,
+          {
+            csv: file.content,
+            reason: coaReason,
+            dryRun: false,
+          }
+        );
+        assert.equal(committed.valid, true, "chart_of_accounts replace-default commit must succeed");
+        assert.equal(committed.setupHealth.healthy, true, "Setup health must pass after replace-default");
+        console.log(
+          `  [OK]   ${"coa (replace-default)".padEnd(22)} | rows=${String(committed.totalRows).padStart(3)} | removed=${committed.removedCount} created=${committed.createdCount} remapped=${committed.remappedCount}`
+        );
+        continue;
+      }
+
+      const updateExisting = step.kind === "chart_of_accounts" ? true : false;
       const dry = await injectJson(app, "POST", `/api/imports/${step.kind}`, adminHeaders, {
         csv: file.content,
         dryRun: true,
+        ...(updateExisting ? { updateExisting: true } : {}),
       });
       if (!dry.valid) {
         console.error(`  [FAIL] ${step.kind} dry-run failed (${dry.errors.length} errors):`);
@@ -270,6 +317,7 @@ async function main() {
       const committed = await injectJson(app, "POST", `/api/imports/${step.kind}`, adminHeaders, {
         csv: file.content,
         dryRun: false,
+        ...(updateExisting ? { updateExisting: true } : {}),
       });
       assert.equal(committed.valid, true, `${step.kind} commit must succeed`);
       console.log(

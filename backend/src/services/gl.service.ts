@@ -122,47 +122,87 @@ export async function ensureAccountingDefaults(
     return;
   }
 
-  // 1. Set-based COA insert (1 query instead of 28 sequential inserts)
-  await tx
-    .insert(chartOfAccounts)
-    .values(
-      DEFAULT_COA.map((def) => ({
-        companyId: effectiveCompanyId,
-        code: def.code,
-        name: def.name,
-        accountType: def.accountType,
-        normalBalance: def.normalBalance,
-        isSystem: true,
-        isActive: true,
-      }))
-    )
-    .onConflictDoNothing();
+  // Inspect existing COA and GL mappings first so a company that explicitly
+  // replaced the default chart with custom account codes (and has all required
+  // GL mappings bound) never gets default 1000..5900 accounts re-inserted on
+  // startup or cache reset.
+  const [existingCoaRows, existingMappingRows] = await Promise.all([
+    tx
+      .select({
+        id: chartOfAccounts.id,
+        code: chartOfAccounts.code,
+        accountType: chartOfAccounts.accountType,
+      })
+      .from(chartOfAccounts)
+      .where(eq(chartOfAccounts.companyId, effectiveCompanyId)),
+    tx
+      .select({
+        mappingKey: glAccountMappings.mappingKey,
+        accountId: glAccountMappings.accountId,
+      })
+      .from(glAccountMappings)
+      .where(eq(glAccountMappings.companyId, effectiveCompanyId)),
+  ]);
 
-  const coaRows = await tx
-    .select({
-      id: chartOfAccounts.id,
-      code: chartOfAccounts.code,
-      accountType: chartOfAccounts.accountType,
-    })
-    .from(chartOfAccounts)
-    .where(eq(chartOfAccounts.companyId, effectiveCompanyId));
-  const byCode = new Map(coaRows.map((a) => [a.code, a]));
+  const existingById = new Map(existingCoaRows.map((a) => [a.id, a]));
+  const boundKeys = new Set(
+    existingMappingRows
+      .filter((m) => existingById.has(m.accountId))
+      .map((m) => m.mappingKey)
+  );
+  const missingDefs =
+    existingCoaRows.length === 0
+      ? DEFAULT_COA
+      : DEFAULT_COA.filter((def) => !def.mappingKey || !boundKeys.has(def.mappingKey));
 
-  // 2. Set-based GL account mapping insert (1 query instead of 28 sequential inserts)
-  const mappingRows: Array<typeof glAccountMappings.$inferInsert> = [];
-  for (const def of DEFAULT_COA) {
-    if (!def.mappingKey) continue;
-    const acct = byCode.get(def.code);
-    // Never silently bind a mapping to an existing custom account of the wrong accountType
-    if (!acct || acct.accountType !== def.accountType) continue;
-    mappingRows.push({
-      companyId: effectiveCompanyId,
-      mappingKey: def.mappingKey,
-      accountId: acct.id,
-    });
+  // 1. Set-based COA insert only for missing default accounts
+  if (missingDefs.length > 0) {
+    await tx
+      .insert(chartOfAccounts)
+      .values(
+        missingDefs.map((def) => ({
+          companyId: effectiveCompanyId,
+          code: def.code,
+          name: def.name,
+          accountType: def.accountType,
+          normalBalance: def.normalBalance,
+          isSystem: true,
+          isActive: true,
+        }))
+      )
+      .onConflictDoNothing();
   }
-  if (mappingRows.length > 0) {
-    await tx.insert(glAccountMappings).values(mappingRows).onConflictDoNothing();
+
+  // 2. Set-based GL account mapping insert for any still-missing required mapping keys
+  if (missingDefs.some((d) => Boolean(d.mappingKey))) {
+    const coaRows =
+      missingDefs.length > 0
+        ? await tx
+            .select({
+              id: chartOfAccounts.id,
+              code: chartOfAccounts.code,
+              accountType: chartOfAccounts.accountType,
+            })
+            .from(chartOfAccounts)
+            .where(eq(chartOfAccounts.companyId, effectiveCompanyId))
+        : existingCoaRows;
+    const byCode = new Map(coaRows.map((a) => [a.code, a]));
+
+    const mappingRows: Array<typeof glAccountMappings.$inferInsert> = [];
+    for (const def of missingDefs) {
+      if (!def.mappingKey || boundKeys.has(def.mappingKey)) continue;
+      const acct = byCode.get(def.code);
+      // Never silently bind a mapping to an existing custom account of the wrong accountType
+      if (!acct || acct.accountType !== def.accountType) continue;
+      mappingRows.push({
+        companyId: effectiveCompanyId,
+        mappingKey: def.mappingKey,
+        accountId: acct.id,
+      });
+    }
+    if (mappingRows.length > 0) {
+      await tx.insert(glAccountMappings).values(mappingRows).onConflictDoNothing();
+    }
   }
 
   // 3. Base currency (only insert if company has zero currencies)
@@ -1349,7 +1389,7 @@ export async function closeFiscalYear(
  * for a different account type).
  */
 export async function getAccountingSetupHealth(
-  db: AppDatabase,
+  db: DbOrTx,
   actorOrCompanyId?: RequestActor | string
 ): Promise<AccountingSetupHealthDto> {
   const companyId = resolveCompanyId(actorOrCompanyId);

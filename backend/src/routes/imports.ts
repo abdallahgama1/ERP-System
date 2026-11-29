@@ -6,6 +6,7 @@ import {
   csvImportRequestSchema,
   openingBalancesImportSchema,
   renderCsvTemplate,
+  replaceDefaultChartSchema,
   reverseOpeningBalancesSchema,
   type ImportDatasetKind,
   type StandardImportKind,
@@ -19,6 +20,7 @@ import {
   getOpeningCutoverStatus,
   importOpeningBalances,
   importStandardDataset,
+  replaceDefaultChartOfAccounts,
   reverseOpeningBalances,
 } from "../services/csv-import.service.ts";
 import { actorCompanyId, parseOrThrow } from "../services/stock-locks.ts";
@@ -89,6 +91,25 @@ export async function importRoutes(app: FastifyInstance) {
       eventBroadcaster.broadcast("fixed_assets_updated", { source: "opening_balance_reversal" }, companyId);
       eventBroadcaster.broadcast("treasury_updated", { source: "opening_balance_reversal" }, companyId);
       eventBroadcaster.broadcast("audit_updated", { source: "opening_balance_reversal" }, companyId);
+      return result;
+    }
+  );
+
+  app.post(
+    "/api/imports/chart_of_accounts/replace-default",
+    { preHandler: requireRole("admin"), bodyLimit: IMPORT_BODY_LIMIT },
+    async (req) => {
+      const data = parseOrThrow(
+        replaceDefaultChartSchema,
+        req.body,
+        "Invalid replace default chart payload"
+      );
+      const result = await replaceDefaultChartOfAccounts(getDb(), req.authUser!, data, req.ip);
+      if (!data.dryRun && result.valid) {
+        const companyId = actorCompanyId(req.authUser!);
+        eventBroadcaster.broadcast("accounting_updated", { source: "replace_default_coa" }, companyId);
+        eventBroadcaster.broadcast("audit_updated", { source: "replace_default_coa" }, companyId);
+      }
       return result;
     }
   );

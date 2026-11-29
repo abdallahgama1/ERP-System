@@ -46,14 +46,24 @@ This runbook governs migrating an existing single-company business from legacy a
    - **Re-Import Behavior (COA, Customers, Vendors, Products):**
      - **Default (`updateExisting = false`):** Any row matching an existing `code` or `sku` is **rejected** in dry-run and commit with an `"already exists"` error so accidental re-uploads never silently overwrite master data.
      - **Explicit Update Mode (`updateExisting = true`):** Updates **only the columns present in the uploaded CSV headers** (omitted columns remain unchanged) and **never touches financial or stock balances** (`qtyOnHand`, `avgCost`, `paidAmount`, `accountType`, `normalBalance`, or journal lines).
+   - **Importing a Real Chart of Accounts (28 Default Accounts & Mappings Always Exist):**
+     Every new or migrated company starts with the 28 baseline system accounts (`1000`–`5900`) and all 28 `gl_account_mappings` pre-seeded (via company creation and forward migration `0015_seed_accounting_defaults.sql`). Two explicit cutover paths are supported:
+     - **Path (a) — Map onto defaults by code (`updateExisting = true`):** Keep the standard 4-digit codes (`1000`, `1100`, `1200`, `2000`, `3100`, etc.) and upload your real COA CSV to `POST /api/imports/chart_of_accounts` with `"updateExisting": true`. Matching default codes rename/update `name`, `description`, and `is_active` while preserving `account_type`, `normal_balance`, and all 28 GL control mappings; any additional company accounts (`1030`, `1031`, `4100`, etc.) are inserted cleanly.
+     - **Path (b) — Explicit, audited "Replace Default Chart" (`POST /api/imports/chart_of_accounts/replace-default`):** Use this when your accountant requires a completely custom numbering scheme (e.g., 5-digit Egyptian/IFRS codes such as `11100`, `11200`, `21100`, `41100`, `51100`) instead of `1000`–`5900`.
+       - **Strict precondition:** Allowed **only** while **zero journal entries** (and zero bound treasury accounts, fixed assets, or expense claim lines) exist for the company; otherwise rejected with HTTP `409 COA_REPLACE_BLOCKED`.
+       - **Mapping coverage:** Supply a `mapping_key` column in the CSV (multiple keys separated by `;` or `|`) and/or a `mappings` JSON object (`{ "accounts_receivable": "11200", ... }`), plus an audit `reason` (min 5 chars). Always run with `"dryRun": true` first and inspect `setupHealth`.
+       - **Atomic guarantee:** On commit (`"dryRun": false` with `Idempotency-Key`), old default accounts and mappings are replaced inside a single company-locked transaction, all 28 required GL mappings (and default tax code VAT accounts) are re-pointed to the new accounts, **live Setup Health (`28/28`) is verified inside the transaction** (rolling back on any failure), and `accounting.chart_of_accounts_replaced` is recorded in the tamper-evident audit log chain. Future server restarts will **not** re-insert `1000`–`5900` once all 28 mappings are bound to your custom accounts.
    - Validate ETA Egypt requirements before cutover:
      - Customers: `eta_receiver_type` (`B`, `P`, or `F`); Business (`B`) requires 9-digit Tax Registration Number (RIN); Person (`P`) validates 14-digit National ID when supplied.
      - Vendors: 9-digit RIN or 14-digit National ID when supplied.
      - Products: include `barcode`, `unit`, `eta_code_type` (`GS1`/`EGS`), `eta_item_code`, and `eta_unit_type`.
 3. **Run the Full Rehearsal on a Scratch Database:**
    ```bash
-   # Rehearse with built-in synthetic fixtures:
-   npm run rehearse:cutover
+   # Rehearse Path (a) — map onto default COA codes (updateExisting=true) with built-in fixtures:
+   npm run rehearse:cutover -- --dir scripts/fixtures/cutover-update-coa --coa-mode update
+
+   # Rehearse Path (b) — replace default chart with custom 5-digit COA numbering:
+   npm run rehearse:cutover -- --dir scripts/fixtures/cutover-custom-coa --coa-mode replace
 
    # Rehearse with your own real CSV folder (runs ONLY on local scratch Postgres; refuses prod DATABASE_URL):
    npm run rehearse:cutover -- --dir ./cutover-data --cutover-date 2026-01-01 --currency EGP
@@ -61,7 +71,7 @@ This runbook governs migrating an existing single-company business from legacy a
    Confirm the rehearsal prints:
    - Balanced Opening Trial Balance matching your frozen legacy books
    - **8 / 8 PASS** on Subledger-to-GL Reconciliation
-   - **Healthy** Accounting Setup Health (`15 / 15` mappings valid)
+   - **Healthy** Accounting Setup Health (`28 / 28` mappings valid)
    - **Valid** Audit Log Hash Chain
 
 ---

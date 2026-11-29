@@ -1,0 +1,11 @@
+account_code,debit,credit,description
+11130,"200,000.00",0,Opening CIB Main Operating EGP
+11131,"15,000.00",0,Opening HQ Petty Cashbox
+11200,"75,000.00",0,Opening Accounts Receivable Control
+11300,"42,000.00",0,Opening Inventory Valuation Control
+11400,"3,500.00",0,Opening Input VAT Carryover
+12100,"300,000.00",0,Opening Fixed Assets Cost Control
+12110,0,"72,000.00",Opening Accumulated Depreciation
+21100,0,"52,000.00",Opening Accounts Payable Control
+21400,0,"5,600.00",Opening Output VAT Carryover
+31200,0,"505,900.00",Opening Retained Earnings and Prior Equity

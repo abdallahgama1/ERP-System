@@ -35,6 +35,35 @@ export const csvImportRequestSchema = z.object({
   updateExisting: z.boolean().optional().default(false),
 });
 
+export const replaceDefaultChartSchema = z.object({
+  csv: z.string().min(1, "CSV content is required"),
+  /**
+   * Optional explicit mapping overrides (`mappingKey -> new account code`).
+   * Any required mappingKey not provided here will resolve from a CSV `mapping_key`
+   * column or by matching the default code with matching `account_type`.
+   */
+  mappings: z.record(z.string(), z.string()).optional().default({}),
+  reason: z
+    .string()
+    .trim()
+    .min(5, "A reason of at least 5 characters is required to replace the default chart of accounts")
+    .max(500),
+  dryRun: z.boolean().optional().default(true),
+});
+
+export interface ReplaceDefaultChartResultDto {
+  dryRun: boolean;
+  valid: boolean;
+  totalRows: number;
+  removedCount: number;
+  createdCount: number;
+  remappedCount: number;
+  errors: CsvParseError[];
+  warnings: CsvParseError[];
+  preview: ImportRowPreviewDto[];
+  setupHealth: AccountingSetupHealthDto;
+}
+
 export const openingBalancesImportSchema = z.object({
   cutoverDate: z
     .string()

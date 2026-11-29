@@ -19,10 +19,12 @@ import {
   type OpeningBalancesImportResultDto,
   type OpeningCutoverStatusDto,
   type OpeningReversalBlockerDto,
+  type ReplaceDefaultChartResultDto,
   type ReverseOpeningBalancesResultDto,
   type StandardImportKind,
   type csvImportRequestSchema,
   type openingBalancesImportSchema,
+  type replaceDefaultChartSchema,
   type reverseOpeningBalancesSchema,
 } from "@erp/shared";
 import { and, eq, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
@@ -36,6 +38,7 @@ import {
   companies,
   creditNoteApplications,
   customers,
+  expenseClaimLines,
   expenseClaims,
   fixedAssetDepreciationEntries,
   fixedAssets,
@@ -52,6 +55,7 @@ import {
   salesInvoices,
   salesReturns,
   stockMovements,
+  taxCodes,
   taxonomyItems,
   treasuryAccounts,
   treasuryTransfers,
@@ -667,6 +671,435 @@ async function importChartOfAccounts(
     warnings,
     preview: preview.slice(0, 50),
     setupHealth: liveHealth,
+  };
+}
+
+/**
+ * Explicit, audited "Replace Default Chart of Accounts" action.
+ *
+ * Allowed ONLY while zero journal entries exist for the company (and no treasury accounts,
+ * fixed assets, or expense claim lines reference existing accounts). Every required GL
+ * control mapping (all 28 DEFAULT_COA mapping keys) must resolve to an active,
+ * type-compatible account in the uploaded CSV, and live Setup Health MUST pass inside
+ * the transaction before commit.
+ */
+export async function replaceDefaultChartOfAccounts(
+  db: AppDatabase,
+  actor: RequestActor,
+  input: z.infer<typeof replaceDefaultChartSchema>,
+  ipAddress?: string
+): Promise<ReplaceDefaultChartResultDto> {
+  const companyId = actorCompanyId(actor);
+  const dryRun = input.dryRun ?? true;
+  const parsed = safeParseCsv(input.csv, "chart_of_accounts");
+  const headerSet = new Set(parsed.headers);
+
+  await ensureAccountingDefaults(db, companyId);
+
+  const requiredDefs = DEFAULT_COA.filter(
+    (d): d is (typeof DEFAULT_COA)[number] & { mappingKey: GlMappingKey } => Boolean(d.mappingKey)
+  );
+  const requiredDefByKey = new Map(requiredDefs.map((d) => [d.mappingKey, d]));
+
+  async function inspectBlockers(conn: DbOrTx) {
+    const [jeCount, jlCount, trCount, faCount, expCount, existingCoa] = await Promise.all([
+      conn
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(journalEntries)
+        .where(eq(journalEntries.companyId, companyId)),
+      conn
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(journalLines)
+        .innerJoin(journalEntries, eq(journalEntries.id, journalLines.entryId))
+        .where(eq(journalEntries.companyId, companyId)),
+      conn
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(treasuryAccounts)
+        .where(eq(treasuryAccounts.companyId, companyId)),
+      conn
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(fixedAssets)
+        .where(eq(fixedAssets.companyId, companyId)),
+      conn
+        .select({ cnt: sql<number>`count(*)::int` })
+        .from(expenseClaimLines)
+        .innerJoin(expenseClaims, eq(expenseClaims.id, expenseClaimLines.claimId))
+        .where(eq(expenseClaims.companyId, companyId)),
+      conn.select({ id: chartOfAccounts.id }).from(chartOfAccounts).where(eq(chartOfAccounts.companyId, companyId)),
+    ]);
+
+    const blockers: string[] = [];
+    if ((jeCount[0]?.cnt ?? 0) > 0 || (jlCount[0]?.cnt ?? 0) > 0) {
+      blockers.push(
+        `Company already has ${jeCount[0]?.cnt ?? 0} journal entry(ies); replacing the default chart of accounts is only allowed before any journal entries exist.`
+      );
+    }
+    if ((trCount[0]?.cnt ?? 0) > 0) {
+      blockers.push(
+        `Company already has ${trCount[0]?.cnt ?? 0} treasury account(s) bound to GL accounts. Replace the chart before importing opening treasury accounts.`
+      );
+    }
+    if ((faCount[0]?.cnt ?? 0) > 0) {
+      blockers.push(
+        `Company already has ${faCount[0]?.cnt ?? 0} fixed asset(s) bound to GL accounts. Replace the chart before importing opening fixed assets.`
+      );
+    }
+    if ((expCount[0]?.cnt ?? 0) > 0) {
+      blockers.push(
+        `Company already has ${expCount[0]?.cnt ?? 0} expense claim line(s) bound to GL accounts.`
+      );
+    }
+    return { blockers, existingCoaCount: existingCoa.length };
+  }
+
+  const initialGuard = await inspectBlockers(db);
+  if (initialGuard.blockers.length > 0) {
+    throw new AppError(409, initialGuard.blockers.join(" "), "COA_REPLACE_BLOCKED", {
+      blockers: initialGuard.blockers,
+    });
+  }
+
+  if (parsed.headers.length === 0 || parsed.rows.length === 0) {
+    return {
+      dryRun,
+      valid: false,
+      totalRows: 0,
+      removedCount: initialGuard.existingCoaCount,
+      createdCount: 0,
+      remappedCount: 0,
+      errors: [{ row: 1, column: "csv", message: "CSV contains no data rows" }],
+      warnings: [],
+      preview: [],
+      setupHealth: {
+        healthy: false,
+        totalMappings: requiredDefs.length,
+        validMappings: 0,
+        issues: [],
+      },
+    };
+  }
+
+  const hasMappingKeyCol = hasAnyHeader(headerSet, "mapping_key", "gl_mapping_key");
+  const hasDescCol = hasAnyHeader(headerSet, "description");
+  const hasActiveCol = hasAnyHeader(headerSet, "is_active");
+  const hasNormalCol = hasAnyHeader(headerSet, "normal_balance");
+
+  const errors: CsvParseError[] = [];
+  const warnings: CsvParseError[] = [];
+  const preview: ImportRowPreviewDto[] = [];
+  const seenCodes = new Set<string>();
+  const csvMappingByKey = new Map<string, string>();
+
+  interface ReplacementCoaRow {
+    rowNumber: number;
+    code: string;
+    name: string;
+    accountType: AccountTypeShared;
+    normalBalance: NormalBalanceShared;
+    description: string;
+    isActive: boolean;
+  }
+  const validRows: ReplacementCoaRow[] = [];
+
+  for (const r of parsed.rows) {
+    const code = normalizeArabicDigits(r.values.code || r.values.account_code || "").trim();
+    const name = (r.values.name || r.values.account_name || "").trim();
+    const rawType = (r.values.account_type || r.values.type || "").trim().toLowerCase();
+    const rawNormal = hasNormalCol ? (r.values.normal_balance || "").trim().toLowerCase() : "";
+    const description = hasDescCol ? (r.values.description || "").trim() : "";
+    const parsedActive = hasActiveCol ? parseLocalizedBoolean(r.values.is_active, true) : true;
+    const rawMappingKey = hasMappingKeyCol
+      ? (r.values.mapping_key || r.values.gl_mapping_key || "").trim()
+      : "";
+
+    let rowHasError = false;
+    if (!code) {
+      errors.push({ row: r.rowNumber, column: "code", message: "Account code is required" });
+      rowHasError = true;
+    } else if (seenCodes.has(code)) {
+      errors.push({ row: r.rowNumber, column: "code", message: `Duplicate account code '${code}' in CSV`, value: code });
+      rowHasError = true;
+    } else {
+      seenCodes.add(code);
+    }
+
+    if (!name) {
+      errors.push({ row: r.rowNumber, column: "name", message: "Account name is required" });
+      rowHasError = true;
+    }
+
+    if (!VALID_ACCOUNT_TYPES.has(rawType as AccountTypeShared)) {
+      errors.push({
+        row: r.rowNumber,
+        column: "account_type",
+        message: "account_type must be one of: asset, liability, equity, revenue, expense",
+        value: rawType,
+      });
+      rowHasError = true;
+    }
+
+    const accountType = (VALID_ACCOUNT_TYPES.has(rawType as AccountTypeShared)
+      ? rawType
+      : "asset") as AccountTypeShared;
+    let normalBalance = defaultNormalBalance(accountType);
+    if (rawNormal) {
+      if (!VALID_NORMAL_BALANCES.has(rawNormal as NormalBalanceShared)) {
+        errors.push({
+          row: r.rowNumber,
+          column: "normal_balance",
+          message: "normal_balance must be 'debit' or 'credit'",
+          value: rawNormal,
+        });
+        rowHasError = true;
+      } else {
+        normalBalance = rawNormal as NormalBalanceShared;
+      }
+    }
+
+    if (parsedActive === null) {
+      errors.push({
+        row: r.rowNumber,
+        column: "is_active",
+        message: "is_active must be true/false (or 1/0, yes/no)",
+        value: r.values.is_active,
+      });
+      rowHasError = true;
+    }
+
+    if (rawMappingKey) {
+      const mappingKeys = rawMappingKey
+        .split(/[;|]/)
+        .map((k) => k.trim())
+        .filter(Boolean);
+      for (const mk of mappingKeys) {
+        if (!requiredDefByKey.has(mk as GlMappingKey)) {
+          errors.push({
+            row: r.rowNumber,
+            column: "mapping_key",
+            message: `Unknown GL mapping_key '${mk}'`,
+            value: mk,
+          });
+          rowHasError = true;
+        } else if (csvMappingByKey.has(mk)) {
+          errors.push({
+            row: r.rowNumber,
+            column: "mapping_key",
+            message: `Duplicate mapping_key '${mk}' assigned to multiple rows`,
+            value: mk,
+          });
+          rowHasError = true;
+        } else if (code) {
+          csvMappingByKey.set(mk, code);
+        }
+      }
+    }
+
+    if (!rowHasError) {
+      validRows.push({
+        rowNumber: r.rowNumber,
+        code,
+        name,
+        accountType,
+        normalBalance,
+        description,
+        isActive: parsedActive ?? true,
+      });
+      preview.push({
+        row: r.rowNumber,
+        action: "create",
+        summary: `${code} — ${name} (${accountType}/${normalBalance})`,
+      });
+    }
+  }
+
+  // Validate explicit mapping keys in input.mappings
+  const explicitMappings = input.mappings ?? {};
+  for (const [k, targetCode] of Object.entries(explicitMappings)) {
+    if (!requiredDefByKey.has(k as GlMappingKey)) {
+      errors.push({
+        row: 1,
+        column: "mappings",
+        message: `Unknown GL mapping key '${k}' in mappings override`,
+        value: `${k}=${targetCode}`,
+      });
+    }
+  }
+
+  // Resolve all 28 required GL mappings against the incoming CSV chart ONLY
+  const newByCode = new Map(validRows.map((v) => [v.code, v]));
+  const resolvedMappingCodeByKey = new Map<GlMappingKey, string>();
+
+  for (const def of requiredDefs) {
+    const explicitCode = explicitMappings[def.mappingKey]?.trim();
+    const csvCode = csvMappingByKey.get(def.mappingKey)?.trim();
+    const chosenCode = explicitCode || csvCode || (newByCode.has(def.code) ? def.code : "");
+    if (!chosenCode) {
+      continue;
+    }
+    const targetRow = newByCode.get(chosenCode);
+    if (!targetRow) {
+      errors.push({
+        row: 1,
+        column: "mappings",
+        message: `GL mapping '${def.mappingKey}' points to code '${chosenCode}', which does not exist in the uploaded CSV`,
+        value: `${def.mappingKey}->${chosenCode}`,
+      });
+      continue;
+    }
+    resolvedMappingCodeByKey.set(def.mappingKey, targetRow.code);
+  }
+
+  // Project Setup Health strictly against the replacement chart (starting from an empty old chart)
+  const projectedMappings = Array.from(resolvedMappingCodeByKey.entries()).map(([mappingKey, code]) => ({
+    mappingKey,
+    accountId: `pending:${code}`,
+  }));
+  const projectedHealth = projectSetupHealth([], projectedMappings, validRows);
+
+  if (!projectedHealth.healthy) {
+    for (const issue of projectedHealth.issues) {
+      errors.push({
+        row: 1,
+        column: "mappings",
+        message: `Setup health check failed for '${issue.mappingKey}' (${issue.status}): ${issue.instructions}`,
+        value: issue.mappingKey,
+      });
+    }
+  }
+
+  if (dryRun || errors.length > 0) {
+    return {
+      dryRun,
+      valid: errors.length === 0 && projectedHealth.healthy,
+      totalRows: parsed.rows.length,
+      removedCount: initialGuard.existingCoaCount,
+      createdCount: validRows.length,
+      remappedCount: resolvedMappingCodeByKey.size,
+      errors,
+      warnings,
+      preview: preview.slice(0, 50),
+      setupHealth: projectedHealth,
+    };
+  }
+
+  const txResult = await db.transaction(async (tx) => {
+    // Serialize against concurrent postings/cutover imports for this company
+    await tx.execute(sql`SELECT id FROM companies WHERE id = ${companyId} FOR UPDATE`);
+
+    const lockedGuard = await inspectBlockers(tx);
+    if (lockedGuard.blockers.length > 0) {
+      throw new AppError(409, lockedGuard.blockers.join(" "), "COA_REPLACE_BLOCKED", {
+        blockers: lockedGuard.blockers,
+      });
+    }
+
+    // 1. Delete existing GL mappings and default chart rows
+    await tx.delete(glAccountMappings).where(eq(glAccountMappings.companyId, companyId));
+    const deletedAccounts = await tx
+      .delete(chartOfAccounts)
+      .where(eq(chartOfAccounts.companyId, companyId))
+      .returning({ id: chartOfAccounts.id });
+
+    // 2. Insert replacement accounts (mark accounts bound to required control mappings as isSystem=true)
+    const boundCodes = new Set(resolvedMappingCodeByKey.values());
+    const insertedRows: Array<{ id: string; code: string }> = [];
+    for (const chunk of chunkArray(validRows, 500)) {
+      const inserted = await tx
+        .insert(chartOfAccounts)
+        .values(
+          chunk.map((v) => ({
+            companyId,
+            code: v.code,
+            name: v.name,
+            accountType: v.accountType,
+            normalBalance: v.normalBalance,
+            description: v.description,
+            isSystem: boundCodes.has(v.code),
+            isActive: v.isActive,
+          }))
+        )
+        .returning({ id: chartOfAccounts.id, code: chartOfAccounts.code });
+      insertedRows.push(...inserted);
+    }
+
+    const insertedIdByCode = new Map(insertedRows.map((r) => [r.code, r.id]));
+
+    // 3. Re-point all 28 required GL mappings to the new account IDs
+    const newMappingValues = Array.from(resolvedMappingCodeByKey.entries()).map(([mappingKey, code]) => {
+      const accountId = insertedIdByCode.get(code);
+      if (!accountId) {
+        throw new AppError(500, `Internal error resolving new account ID for code '${code}'`, "INTERNAL_ERROR");
+      }
+      return { companyId, mappingKey, accountId };
+    });
+    await tx.insert(glAccountMappings).values(newMappingValues);
+
+    // 4. Re-bind default tax code GL accounts (if set to null by ON DELETE SET NULL) to the new VAT accounts
+    const newInputVatId = insertedIdByCode.get(resolvedMappingCodeByKey.get("input_vat") ?? "") ?? null;
+    const newOutputVatId = insertedIdByCode.get(resolvedMappingCodeByKey.get("output_vat") ?? "") ?? null;
+    if (newInputVatId || newOutputVatId) {
+      await tx
+        .update(taxCodes)
+        .set({
+          ...(newInputVatId ? { inputAccountId: newInputVatId } : {}),
+          ...(newOutputVatId ? { outputAccountId: newOutputVatId } : {}),
+        })
+        .where(eq(taxCodes.companyId, companyId));
+    }
+
+    // 5. Mandatory live Setup Health verification inside the same transaction
+    invalidateAccountingDefaultsCache(companyId);
+    const liveHealth = await getAccountingSetupHealth(tx, actor);
+    if (!liveHealth.healthy) {
+      throw new AppError(
+        400,
+        `Chart replacement aborted: setup health failed with ${liveHealth.issues.length} issue(s).`,
+        "COA_REPLACE_SETUP_HEALTH_FAILED",
+        { setupHealth: liveHealth }
+      );
+    }
+
+    // 6. Record tamper-evident audit entry
+    await writeAuditLog(tx, {
+      companyId,
+      userId: actor.id,
+      userName: actor.name,
+      userRole: actor.role,
+      action: "accounting.chart_of_accounts_replaced",
+      entityType: "accounting",
+      entityId: companyId,
+      entityLabel: `Replaced Default COA (${deletedAccounts.length} removed, ${insertedRows.length} created, ${newMappingValues.length} remapped)`,
+      details: {
+        reason: input.reason,
+        removedCount: deletedAccounts.length,
+        createdCount: insertedRows.length,
+        remappedCount: newMappingValues.length,
+        mappings: Object.fromEntries(resolvedMappingCodeByKey.entries()),
+      },
+      ipAddress,
+    });
+
+    return {
+      removedCount: deletedAccounts.length,
+      createdCount: insertedRows.length,
+      remappedCount: newMappingValues.length,
+      setupHealth: liveHealth,
+    };
+  });
+
+  invalidateAccountingDefaultsCache(companyId);
+
+  return {
+    dryRun: false,
+    valid: true,
+    totalRows: parsed.rows.length,
+    removedCount: txResult.removedCount,
+    createdCount: txResult.createdCount,
+    remappedCount: txResult.remappedCount,
+    errors: [],
+    warnings,
+    preview: preview.slice(0, 50),
+    setupHealth: txResult.setupHealth,
   };
 }
 

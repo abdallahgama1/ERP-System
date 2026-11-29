@@ -1,0 +1,31 @@
+code,name,account_type,normal_balance,description,is_active,mapping_key
+11100,Cash & Bank Control (IFRS 5-Digit),asset,debit,Primary cash and bank control account,true,default_cash_bank
+11110,POS Cash Drawer Control,asset,debit,Point of sale cash drawer,true,pos_cash_drawer
+11120,Card & Wallet Clearing,asset,debit,POS card and mobile wallet clearing,true,card_clearing
+11130,Main Operating Bank - CIB EGP,asset,debit,Primary corporate EGP operating bank account (synthetic),true,
+11131,HQ Petty Cashbox,asset,debit,Headquarters petty cashbox (synthetic),true,
+11200,Trade Accounts Receivable,asset,debit,Customer receivables control,true,accounts_receivable
+11300,Merchandise Inventory Asset,asset,debit,Warehouse inventory asset control,true,inventory_asset
+11310,Inventory In-Transit,asset,debit,Inter-branch inventory in transit,true,in_transit_inventory
+11320,Work in Progress Inventory,asset,debit,Manufacturing WIP inventory,true,wip_inventory
+11400,Input VAT Recoverable,asset,debit,Recoverable purchase VAT,true,input_vat
+12100,Property Plant & Equipment - Cost,asset,debit,Fixed assets historical cost,true,fixed_assets_cost
+12110,Accumulated Depreciation,asset,credit,Contra-asset accumulated depreciation,true,accumulated_depreciation
+21100,Trade Accounts Payable,liability,credit,Vendor payables control,true,accounts_payable
+21200,Goods Received Not Invoiced,liability,credit,GRNI clearing liability,true,grni
+21300,Customer Retainers & Advances,liability,credit,Unearned customer advances,true,retainer_liability
+21400,Output VAT Payable,liability,credit,Collected sales VAT payable,true,output_vat
+21500,Employee Reimbursements Payable,liability,credit,Approved employee expense claims payable,true,employee_reimbursements
+31100,Opening Balance Equity,equity,credit,Cutover opening balance equity,true,opening_equity
+31200,Retained Earnings,equity,credit,Accumulated retained earnings,true,retained_earnings
+41100,Sales Revenue,revenue,credit,Operating merchandise sales revenue,true,sales_revenue
+51100,Cost of Goods Sold,expense,debit,Direct cost of merchandise sold,true,cogs
+51200,Inventory Shrinkage & Adjustment,expense,debit,Cycle count variance and shrinkage,true,inventory_adjustment
+51300,Inventory Write-Off Expense,expense,debit,Damaged or expired stock write-offs,true,write_off_expense
+51400,POS Cash Over & Short,expense,debit,POS shift cash variance,true,cash_over_short
+52100,General Operating Expenses,expense,debit,General and administrative expenses,true,operating_expenses
+53100,Realized FX Gain & Loss,expense,debit,Realized foreign exchange differences,true,realized_fx
+53200,Unrealized FX Gain & Loss,expense,debit,Period-end unrealized FX revaluation,true,unrealized_fx
+54100,Depreciation Expense,expense,debit,Monthly fixed asset depreciation expense,true,depreciation_expense
+54200,Gain & Loss on Asset Disposal,expense,debit,Fixed asset retirement gain or loss,true,asset_disposal_gain_loss
+59100,Purchase Price & Rounding Variance,expense,debit,Three-way match and rounding variance,true,rounding_variance

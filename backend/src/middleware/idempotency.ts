@@ -94,6 +94,7 @@ const IDEMPOTENCY_REQUIRED_ROUTE_PATTERNS: readonly RegExp[] = [
   // Imports (dryRun=true previews are excluded dynamically)
   /^\/api\/imports\/opening-balances$/,
   /^\/api\/imports\/opening-balances\/reverse$/,
+  /^\/api\/imports\/chart_of_accounts\/replace-default$/,
   /^\/api\/imports\/[^/]+$/,
   // Inventory & Stock
   /^\/api\/products$/,
