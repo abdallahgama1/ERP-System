@@ -2,21 +2,55 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 import { apiRequest, attachPageErrorTracker, signupFirstAdmin } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/db";
 
-const DELAY_MS = 4_200;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type FaultAction =
-  | { kind: "status"; status: number; body: Record<string, unknown>; delayMs?: number }
-  | { kind: "abort"; delayMs?: number }
-  | { kind: "continue"; delayMs?: number };
+  | { kind: "status"; status: number; body: Record<string, unknown>; hold?: boolean }
+  | { kind: "abort"; hold?: boolean }
+  | { kind: "continue"; hold?: boolean };
 
 interface CapturedAttempt {
   key: string | null;
   body: Record<string, unknown> | null;
 }
 
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+  resolved: boolean;
+}
+
+function makeDeferred(): Deferred {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  const d: Deferred = {
+    promise,
+    resolved: false,
+    resolve: () => {
+      if (!d.resolved) {
+        d.resolved = true;
+        resolve();
+      }
+    },
+  };
+  return d;
+}
+
+/**
+ * Intercepts a sequence of POST requests with explicit per-attempt request/completion events
+ * and optional deterministic `hold: true` gates (zero fixed-sleep timing margins).
+ */
 async function interceptPostSequence(page: Page, urlPattern: string, actions: FaultAction[]) {
   const captured: CapturedAttempt[] = [];
+  const startedGates: Deferred[] = actions.map(() => makeDeferred());
+  const releaseGates: Deferred[] = actions.map((a) => {
+    const d = makeDeferred();
+    if (!a.hold) d.resolve();
+    return d;
+  });
+  const doneGates: Deferred[] = actions.map(() => makeDeferred());
   let idx = 0;
 
   const handler = async (route: Route) => {
@@ -25,6 +59,9 @@ async function interceptPostSequence(page: Page, urlPattern: string, actions: Fa
       await route.continue();
       return;
     }
+
+    const attemptIdx = idx;
+    idx += 1;
 
     let parsedBody: Record<string, unknown> | null = null;
     try {
@@ -38,36 +75,45 @@ async function interceptPostSequence(page: Page, urlPattern: string, actions: Fa
       body: parsedBody,
     });
 
-    const action = actions[idx] ?? { kind: "continue", delayMs: 0 };
-    idx += 1;
-
-    if (action.delayMs && action.delayMs > 0) {
-      await new Promise((r) => setTimeout(r, action.delayMs));
+    startedGates[attemptIdx]?.resolve();
+    if (releaseGates[attemptIdx]) {
+      await releaseGates[attemptIdx].promise;
     }
 
-    if (action.kind === "abort") {
-      await route.abort("failed");
-      return;
+    const action = actions[attemptIdx] ?? { kind: "continue" };
+    try {
+      if (action.kind === "abort") {
+        await route.abort("failed");
+        return;
+      }
+      if (action.kind === "status") {
+        await route.fulfill({
+          status: action.status,
+          contentType: "application/json",
+          body: JSON.stringify(action.body),
+        });
+        return;
+      }
+      await route.continue();
+    } finally {
+      doneGates[attemptIdx]?.resolve();
     }
-    if (action.kind === "status") {
-      await route.fulfill({
-        status: action.status,
-        contentType: "application/json",
-        body: JSON.stringify(action.body),
-      });
-      return;
-    }
-    await route.continue();
   };
 
   await page.route(urlPattern, handler);
   return {
     captured,
-    remove: () => page.unroute(urlPattern, handler),
+    waitForAttempt: (attemptIdx: number) => startedGates[attemptIdx]?.promise ?? Promise.resolve(),
+    release: (attemptIdx: number) => releaseGates[attemptIdx]?.resolve(),
+    waitForDone: (attemptIdx: number) => doneGates[attemptIdx]?.promise ?? Promise.resolve(),
+    remove: async () => {
+      for (const g of releaseGates) g.resolve();
+      await page.unroute(urlPattern, handler);
+    },
   };
 }
 
-test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3.8s Delayed API)", () => {
+test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (Event-Gated)", () => {
   test.beforeAll(async () => {
     await resetTestDatabase();
   });
@@ -115,16 +161,19 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await branchDialog.locator("#branch_location").fill("Port Road");
     await branchDialog.locator("#contact_number").fill("+201001234567");
 
-    // (a) 500 on first attempt with 3.8s delay -> spinner + "Still working..." -> re-enables -> retry sends SAME key -> 201
+    // (a) Held 500 on first attempt -> spinner + "Still working..." -> release -> re-enables -> retry sends SAME key -> 201
     const br500 = await interceptPostSequence(page, "**/api/branches", [
-      { kind: "status", status: 500, body: { message: "Simulated 500", code: "SERVER_ERROR" }, delayMs: DELAY_MS },
-      { kind: "continue", delayMs: 0 },
+      { kind: "status", status: 500, body: { message: "Simulated 500", code: "SERVER_ERROR" }, hold: true },
+      { kind: "continue" },
     ]);
     const brSubmit = branchDialog.locator('button[type="submit"]');
     await brSubmit.click();
+    await br500.waitForAttempt(0);
     await expect(brSubmit).toBeDisabled({ timeout: 2_000 });
     await expect(branchDialog.getByTestId("submit-spinner")).toBeVisible({ timeout: 2_000 });
-    await expect(branchDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 5_000 });
+    await expect(branchDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 8_000 });
+    br500.release(0);
+    await br500.waitForDone(0);
 
     // After 500, dialog stays open with values intact & button re-enables
     await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
@@ -132,6 +181,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
 
     // Retry sends EXACT SAME Idempotency-Key and succeeds
     await brSubmit.click();
+    await br500.waitForDone(1);
     await expect(branchDialog).toBeHidden({ timeout: 10_000 });
     await br500.remove();
 
@@ -139,7 +189,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     expect(br500.captured[0].key).toMatch(UUID_RE);
     expect(br500.captured[1].key).toBe(br500.captured[0].key);
 
-    const brList1 = ((await (await apiRequest(page, "GET", "/api/branches")).json()).branches as Array<{ name: string }>);
+    const brList1 = (await (await apiRequest(page, "GET", "/api/branches")).json()).branches as Array<{ name: string }>;
     expect(brList1.filter((b) => b.name === "Suez Error Branch")).toHaveLength(1);
 
     // (b) Validation 409 (real duplicate branch name) -> form stays editable with values intact -> edit & retry sends NEW key
@@ -150,10 +200,15 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await branchDialog.locator("#contact_number").fill("+201001234568");
 
     const br409 = await interceptPostSequence(page, "**/api/branches", [
-      { kind: "continue", delayMs: 0 },
-      { kind: "continue", delayMs: 0 },
+      { kind: "continue" },
+      { kind: "continue" },
     ]);
+    const br409ResPromise = page.waitForResponse(
+      (res) => res.url().includes("/api/branches") && res.request().method() === "POST"
+    );
     await brSubmit.click();
+    const br409Res = await br409ResPromise;
+    expect(br409Res.status()).toBe(409);
     await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
     await expect(branchDialog).toBeVisible();
     await expect(branchDialog.locator("#branch_name")).toHaveValue("Suez Error Branch");
@@ -162,6 +217,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     // Edit branch name and resubmit -> must use a NEW Idempotency-Key
     await branchDialog.locator("#branch_name").fill("Suez Second Branch");
     await brSubmit.click();
+    await br409.waitForDone(1);
     await expect(branchDialog).toBeHidden({ timeout: 10_000 });
     await br409.remove();
 
@@ -178,15 +234,20 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await branchDialog.locator("#contact_number").fill("+201001234569");
 
     const brAbort = await interceptPostSequence(page, "**/api/branches", [
-      { kind: "abort", delayMs: 250 },
-      { kind: "continue", delayMs: 0 },
+      { kind: "abort", hold: true },
+      { kind: "continue" },
     ]);
     await brSubmit.click();
+    await brAbort.waitForAttempt(0);
+    await expect(brSubmit).toBeDisabled({ timeout: 2_000 });
+    brAbort.release(0);
+    await brAbort.waitForDone(0);
     await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
     await expect(branchDialog).toBeVisible();
     await expect(branchDialog.locator("#branch_name")).toHaveValue("Tanta Abort Branch");
 
     await brSubmit.click();
+    await brAbort.waitForDone(1);
     await expect(branchDialog).toBeHidden({ timeout: 10_000 });
     await brAbort.remove();
 
@@ -205,6 +266,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       { kind: "continue" },
     ]);
     await brSubmit.click();
+    await brCloseReopen.waitForDone(0);
     await expect(brSubmit).toBeEnabled({ timeout: 5_000 });
     await branchDialog.getByRole("button", { name: /^Cancel$/i }).click();
     await expect(branchDialog).toBeHidden();
@@ -220,6 +282,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await branchDialog.locator("#branch_location").fill("Clean Street");
     await branchDialog.locator("#contact_number").fill("+201001234571");
     await brSubmit.click();
+    await brCloseReopen.waitForDone(1);
     await expect(branchDialog).toBeHidden({ timeout: 10_000 });
     await brCloseReopen.remove();
 
@@ -246,21 +309,25 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       return dlg;
     };
 
-    // (a) 500 with 3.8s delay -> spinner + "Still working..." -> re-enables -> retry sends SAME key -> 201
+    // (a) Held 500 -> spinner + "Still working..." -> release -> re-enables -> retry sends SAME key -> 201
     const invDialog = await openAndFillInvoice("Invoice 500 retry");
     const invSubmit = invDialog.getByRole("button", { name: /^Save$/i });
     const inv500 = await interceptPostSequence(page, "**/api/sales-invoices", [
-      { kind: "status", status: 500, body: { message: "Simulated invoice 500" }, delayMs: DELAY_MS },
+      { kind: "status", status: 500, body: { message: "Simulated invoice 500" }, hold: true },
       { kind: "continue" },
     ]);
     await invSubmit.click();
+    await inv500.waitForAttempt(0);
     await expect(invSubmit).toBeDisabled({ timeout: 2_000 });
     await expect(invDialog.getByTestId("submit-spinner")).toBeVisible({ timeout: 2_000 });
-    await expect(invDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 5_000 });
+    await expect(invDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 8_000 });
+    inv500.release(0);
+    await inv500.waitForDone(0);
     await expect(invSubmit).toBeEnabled({ timeout: 5_000 });
     await expect(invDialog.locator("#inv-notes")).toHaveValue("Invoice 500 retry");
 
     await invSubmit.click();
+    await inv500.waitForDone(1);
     await expect(invDialog).toBeHidden({ timeout: 10_000 });
     await inv500.remove();
 
@@ -277,11 +344,12 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     ]);
     await invDupSubmit.click();
     const dupModal = page.getByTestId("possible-duplicate-dialog");
-    await expect(dupModal).toBeVisible({ timeout: 5_000 });
+    await expect(dupModal).toBeVisible({ timeout: 8_000 });
     await expect(dupModal).toContainText(/INV-/);
 
     // Confirm duplicate -> sends NEW key with confirmDuplicate: true -> succeeds
     await page.getByTestId("confirm-possible-duplicate-btn").click();
+    await inv409.waitForDone(1);
     await expect(dupModal).toBeHidden({ timeout: 10_000 });
     await expect(invDupDialog).toBeHidden({ timeout: 10_000 });
     await inv409.remove();
@@ -293,10 +361,12 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     // (c) Network abort + (d) Close & reopen after failure on Sales Invoice
     const invAbortDialog = await openAndFillInvoice("Abort then close");
     const invAbortSubmit = invAbortDialog.getByRole("button", { name: /^Save$/i });
-    const invAbort = await interceptPostSequence(page, "**/api/sales-invoices", [
-      { kind: "abort", delayMs: 250 },
-    ]);
+    const invAbort = await interceptPostSequence(page, "**/api/sales-invoices", [{ kind: "abort", hold: true }]);
     await invAbortSubmit.click();
+    await invAbort.waitForAttempt(0);
+    await expect(invAbortSubmit).toBeDisabled({ timeout: 2_000 });
+    invAbort.release(0);
+    await invAbort.waitForDone(0);
     await expect(invAbortSubmit).toBeEnabled({ timeout: 5_000 });
     await expect(invAbortDialog.locator("#inv-notes")).toHaveValue("Abort then close");
     await invAbort.remove();
@@ -312,7 +382,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await invReopened.getByRole("button", { name: /^Cancel$/i }).click();
 
     // =========================================================================
-    // 3. RECEIVED PAYMENT: (a) 500 -> SAME key, (b) 400 validation -> NEW key + 409 POSSIBLE_DUPLICATE,
+    // 3. RECEIVED PAYMENT: (a) 500 -> SAME key, (b) 400 validation -> NEW key,
     //                      (c) abort -> SAME key, (d) close & reopen
     // =========================================================================
     await page.goto("/sales/payments");
@@ -328,21 +398,25 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       return dlg;
     };
 
-    // (a) 500 with 3.8s delay -> spinner + "Still working..." -> re-enables -> retry sends SAME key -> 201
+    // (a) Held 500 -> spinner + "Still working..." -> release -> re-enables -> retry sends SAME key -> 201
     const payDialog = await openAndFillPayment("45", "Payment 500 retry");
     const paySubmit = payDialog.getByRole("button", { name: /Record Payment/i });
     const pay500 = await interceptPostSequence(page, "**/api/received-payments", [
-      { kind: "status", status: 500, body: { message: "Simulated payment 500" }, delayMs: DELAY_MS },
+      { kind: "status", status: 500, body: { message: "Simulated payment 500" }, hold: true },
       { kind: "continue" },
     ]);
     await paySubmit.click();
+    await pay500.waitForAttempt(0);
     await expect(paySubmit).toBeDisabled({ timeout: 2_000 });
     await expect(payDialog.getByTestId("submit-spinner")).toBeVisible({ timeout: 2_000 });
-    await expect(payDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 5_000 });
+    await expect(payDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 8_000 });
+    pay500.release(0);
+    await pay500.waitForDone(0);
     await expect(paySubmit).toBeEnabled({ timeout: 5_000 });
     await expect(payDialog.locator('input[type="number"]').first()).toHaveValue("45");
 
     await paySubmit.click();
+    await pay500.waitForDone(1);
     await expect(payDialog).toBeHidden({ timeout: 10_000 });
     await pay500.remove();
 
@@ -358,6 +432,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       { kind: "continue" },
     ]);
     await pay400Submit.click();
+    await pay400.waitForDone(0);
     await expect(pay400Submit).toBeEnabled({ timeout: 5_000 });
     await expect(pay400Dialog).toBeVisible();
     await expect(pay400Dialog.locator('input[type="number"]').first()).toHaveValue("45");
@@ -366,6 +441,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     // Change amount to 55 so it doesn't collide with the 45 payment -> must use NEW key
     await pay400Dialog.locator('input[type="number"]').first().fill("55");
     await pay400Submit.click();
+    await pay400.waitForDone(1);
     await expect(pay400Dialog).toBeHidden({ timeout: 10_000 });
     await pay400.remove();
 
@@ -376,14 +452,19 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     const payAbortDialog = await openAndFillPayment("33", "Abort payment");
     const payAbortSubmit = payAbortDialog.getByRole("button", { name: /Record Payment/i });
     const payAbort = await interceptPostSequence(page, "**/api/received-payments", [
-      { kind: "abort", delayMs: 250 },
+      { kind: "abort", hold: true },
       { kind: "continue" },
     ]);
     await payAbortSubmit.click();
+    await payAbort.waitForAttempt(0);
+    await expect(payAbortSubmit).toBeDisabled({ timeout: 2_000 });
+    payAbort.release(0);
+    await payAbort.waitForDone(0);
     await expect(payAbortSubmit).toBeEnabled({ timeout: 5_000 });
     await expect(payAbortDialog.locator('input[type="number"]').first()).toHaveValue("33");
     // Retry after abort sends SAME key and succeeds
     await payAbortSubmit.click();
+    await payAbort.waitForDone(1);
     await expect(payAbortDialog).toBeHidden({ timeout: 10_000 });
     await payAbort.remove();
     expect(payAbort.captured).toHaveLength(2);
@@ -396,6 +477,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       { kind: "status", status: 500, body: { message: "Transient failure" } },
     ]);
     await payCloseSubmit.click();
+    await payClose.waitForDone(0);
     await expect(payCloseSubmit).toBeEnabled({ timeout: 5_000 });
     await payClose.remove();
     await payCloseDialog.getByRole("button", { name: /^Cancel$/i }).click();
@@ -435,20 +517,24 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       return dlg;
     };
 
-    // (a) 500 with 3.8s delay -> spinner + "Still working..." -> re-enables -> retry sends SAME key -> 201 (1 sale)
+    // (a) Held 500 -> spinner + "Still working..." -> release -> re-enables -> retry sends SAME key -> 201 (1 sale)
     const posDialog = await addItemAndOpenTender();
     const posSubmit = posDialog.getByRole("button", { name: /Complete Sale/i });
     const pos500 = await interceptPostSequence(page, "**/api/pos/checkout", [
-      { kind: "status", status: 500, body: { message: "Simulated POS 500" }, delayMs: DELAY_MS },
+      { kind: "status", status: 500, body: { message: "Simulated POS 500" }, hold: true },
       { kind: "continue" },
     ]);
     await posSubmit.click();
+    await pos500.waitForAttempt(0);
     await expect(posSubmit).toBeDisabled({ timeout: 2_000 });
     await expect(posDialog.getByTestId("submit-spinner")).toBeVisible({ timeout: 2_000 });
-    await expect(posDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 5_000 });
+    await expect(posDialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 8_000 });
+    pos500.release(0);
+    await pos500.waitForDone(0);
     await expect(posSubmit).toBeEnabled({ timeout: 5_000 });
 
     await posSubmit.click();
+    await pos500.waitForDone(1);
     await expect(page.locator("#pos-thermal-receipt")).toBeVisible({ timeout: 10_000 });
     await pos500.remove();
 
@@ -466,10 +552,12 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       { kind: "continue" },
     ]);
     await pos400Submit.click();
+    await pos400.waitForDone(0);
     await expect(pos400Submit).toBeEnabled({ timeout: 5_000 });
     await expect(pos400Dialog).toBeVisible();
 
     await pos400Submit.click();
+    await pos400.waitForDone(1);
     await expect(page.locator("#pos-thermal-receipt")).toBeVisible({ timeout: 10_000 });
     await pos400.remove();
 
@@ -485,6 +573,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
       { kind: "continue" },
     ]);
     await posCloseSubmit.click();
+    await posClose.waitForDone(0);
     await expect(posCloseSubmit).toBeEnabled({ timeout: 5_000 });
     await posCloseDialog.getByRole("button", { name: /^Cancel$/i }).click();
     await expect(posCloseDialog).toBeHidden();
@@ -497,6 +586,7 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     await expect(posReopenedSubmit).toBeEnabled();
     await expect(posReopened.getByTestId("submit-spinner")).toHaveCount(0);
     await posReopenedSubmit.click();
+    await posClose.waitForDone(1);
     await expect(page.locator("#pos-thermal-receipt")).toBeVisible({ timeout: 10_000 });
     await posClose.remove();
 
@@ -507,14 +597,17 @@ test.describe("Error-Path Idempotency, Recovery & Cross-Refresh Duplicate E2E (3
     // (c) Network abort on POS checkout -> falls back cleanly to offline outbox (no stuck state) & syncs to exactly 1 server sale
     const posAbortDialog = await addItemAndOpenTender();
     const posAbortSubmit = posAbortDialog.getByRole("button", { name: /Complete Sale/i });
-    const posAbort = await interceptPostSequence(page, "**/api/pos/checkout", [{ kind: "abort", delayMs: 250 }]);
+    const posAbort = await interceptPostSequence(page, "**/api/pos/checkout", [{ kind: "abort", hold: true }]);
     await posAbortSubmit.click();
+    await posAbort.waitForAttempt(0);
+    posAbort.release(0);
+    await posAbort.waitForDone(0);
     await expect(page.locator("#pos-thermal-receipt")).toBeVisible({ timeout: 10_000 });
     await expect(page.locator("#pos-thermal-receipt")).toContainText("OFFLINE-");
     await posAbort.remove();
 
     await page.getByRole("button", { name: /New Sale/i }).click();
-    // Auto-sync (or clicking Sync) flushes the single offline sale cleanly -> exactly 4 total POS receipts (3 online + 1 synced offline)
+    // Auto-sync flushes the single offline sale cleanly -> exactly 4 total POS receipts (3 online + 1 synced offline)
     await expect(page.getByRole("button", { name: /Sync \(/i })).toBeHidden({ timeout: 15_000 });
 
     const receiptsRes = await apiRequest(page, "GET", `/api/pos/receipts?terminalId=${terminalId}`);

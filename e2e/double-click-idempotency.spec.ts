@@ -1,8 +1,7 @@
-import { expect, test, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { apiRequest, attachPageErrorTracker, signupFirstAdmin } from "./helpers/auth";
 import { resetTestDatabase } from "./helpers/db";
 
-const DELAY_MS = 4_200;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface CapturedPost {
@@ -10,13 +9,31 @@ interface CapturedPost {
   idempotencyKey: string | null;
 }
 
-async function interceptDelayedPost(
-  page: Page,
-  urlPattern: string,
-  delayMs = DELAY_MS
-): Promise<{ captured: CapturedPost[]; remove: () => Promise<void> }> {
+interface ControlledPostIntercept {
+  captured: CapturedPost[];
+  waitForRequest: () => Promise<void>;
+  release: () => void;
+  remove: () => Promise<void>;
+}
+
+/**
+ * Intercepts a POST endpoint with an explicit request-event gate instead of a fixed sleep.
+ * The first matching POST resolves `waitForRequest()` immediately and stays held in flight
+ * until the test calls `release()`, guaranteeing zero race conditions with slow-API UI assertions.
+ */
+async function interceptControlledPost(page: Page, urlPattern: string): Promise<ControlledPostIntercept> {
   const captured: CapturedPost[] = [];
-  const handler = async (route: import("@playwright/test").Route) => {
+  let resolveStarted!: () => void;
+  let resolveRelease!: () => void;
+  const startedPromise = new Promise<void>((r) => {
+    resolveStarted = r;
+  });
+  const releasePromise = new Promise<void>((r) => {
+    resolveRelease = r;
+  });
+  let released = false;
+
+  const handler = async (route: Route) => {
     const req = route.request();
     if (req.method() !== "POST") {
       await route.continue();
@@ -26,36 +43,54 @@ async function interceptDelayedPost(
       url: req.url(),
       idempotencyKey: req.headers()["idempotency-key"] ?? null,
     });
-    await new Promise((r) => setTimeout(r, delayMs));
+    resolveStarted();
+    await releasePromise;
     await route.continue();
   };
+
   await page.route(urlPattern, handler);
   return {
     captured,
-    remove: () => page.unroute(urlPattern, handler),
+    waitForRequest: () => startedPromise,
+    release: () => {
+      if (!released) {
+        released = true;
+        resolveRelease();
+      }
+    },
+    remove: async () => {
+      if (!released) {
+        released = true;
+        resolveRelease();
+      }
+      await page.unroute(urlPattern, handler);
+    },
   };
 }
 
 /**
- * Clicks submit, immediately fires rapid duplicate click + Enter + Escape while pending,
- * and asserts spinner, locked dialog, and 3s "Still working..." feedback.
+ * Clicks submit, waits for the outgoing POST request event, fires rapid duplicate click + Enter + Escape
+ * while the request is deterministically held in flight, asserts spinner + locked dialog + 3s "Still working...",
+ * and only then releases the request to complete.
  */
 async function submitTwiceAndVerifySlowLock(
   page: Page,
   dialog: Locator,
   submitBtn: Locator,
+  intercept: ControlledPostIntercept,
   extraEnterTarget?: Locator
 ): Promise<void> {
   await submitBtn.click();
+  await intercept.waitForRequest();
 
-  // Immediately fire rapid duplicate attempts while the first request is in flight
+  // Fire rapid duplicate attempts while the first request is deterministically held in flight
   await submitBtn.dispatchEvent("click");
   await submitBtn.evaluate((el) => (el as HTMLButtonElement).click());
   if (extraEnterTarget) {
     await extraEnterTarget.press("Enter").catch(() => {});
   }
 
-  // 1. Button disables immediately and spinner appears
+  // 1. Button is disabled and spinner is visible
   await expect(submitBtn).toBeDisabled({ timeout: 2_000 });
   await expect(dialog.getByTestId("submit-spinner")).toBeVisible({ timeout: 2_000 });
 
@@ -63,16 +98,19 @@ async function submitTwiceAndVerifySlowLock(
   await page.keyboard.press("Escape");
   await expect(dialog).toBeVisible();
 
-  // 3. After 3 seconds on the throttled/delayed API, "Still working..." appears
-  await expect(dialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 5_000 });
+  // 3. After 3 seconds with the request still held in flight, "Still working..." appears deterministically
+  await expect(dialog.getByTestId("submit-still-working")).toBeVisible({ timeout: 8_000 });
+
+  // 4. Release the request so the server responds and the dialog completes cleanly
+  intercept.release();
 }
 
-test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", () => {
+test.describe("Double-Click & Slow-API Idempotency E2E (Event-Gated Backend)", () => {
   test.beforeAll(async () => {
     await resetTestDatabase();
   });
 
-  test("prevents duplicate submissions and shows spinner + 'Still working...' across 6 key forms on a 3.4s delayed API", async ({
+  test("prevents duplicate submissions and shows spinner + 'Still working...' across 6 key forms while POST is held in flight", async ({
     page,
   }) => {
     const pageErrors = attachPageErrorTracker(page);
@@ -118,9 +156,15 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     await branchDialog.locator("#branch_location").fill("Corniche Road 42");
     await branchDialog.locator("#contact_number").fill("+201001112233");
 
-    const branchIntercept = await interceptDelayedPost(page, "**/api/branches");
+    const branchIntercept = await interceptControlledPost(page, "**/api/branches");
     const branchSubmitBtn = branchDialog.locator('button[type="submit"]');
-    await submitTwiceAndVerifySlowLock(page, branchDialog, branchSubmitBtn, branchDialog.locator("#contact_number"));
+    await submitTwiceAndVerifySlowLock(
+      page,
+      branchDialog,
+      branchSubmitBtn,
+      branchIntercept,
+      branchDialog.locator("#contact_number")
+    );
 
     await expect(branchDialog).toBeHidden({ timeout: 10_000 });
     await branchIntercept.remove();
@@ -150,9 +194,9 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     await prodSearch.fill("SlowNet Widget");
     await page.getByText(/SlowNet Widget/i).first().click();
 
-    const invIntercept = await interceptDelayedPost(page, "**/api/sales-invoices");
+    const invIntercept = await interceptControlledPost(page, "**/api/sales-invoices");
     const invSubmitBtn = invDialog.getByRole("button", { name: /^Save$/i });
-    await submitTwiceAndVerifySlowLock(page, invDialog, invSubmitBtn);
+    await submitTwiceAndVerifySlowLock(page, invDialog, invSubmitBtn, invIntercept);
 
     await expect(invDialog).toBeHidden({ timeout: 10_000 });
     await invIntercept.remove();
@@ -187,9 +231,9 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     const payAmountInput = payDialog.locator('input[type="number"]').first();
     await payAmountInput.fill("100");
 
-    const payIntercept = await interceptDelayedPost(page, "**/api/received-payments");
+    const payIntercept = await interceptControlledPost(page, "**/api/received-payments");
     const paySubmitBtn = payDialog.getByRole("button", { name: /Record Payment/i });
-    await submitTwiceAndVerifySlowLock(page, payDialog, paySubmitBtn);
+    await submitTwiceAndVerifySlowLock(page, payDialog, paySubmitBtn, payIntercept);
 
     await expect(payDialog).toBeHidden({ timeout: 10_000 });
     await payIntercept.remove();
@@ -199,7 +243,9 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
 
     const payListRes = await apiRequest(page, "GET", "/api/received-payments");
     const payListBody = await payListRes.json();
-    const payments = (payListBody.payments ?? payListBody.receivedPayments ?? payListBody.items ?? []) as Array<{ id: string }>;
+    const payments = (payListBody.payments ?? payListBody.receivedPayments ?? payListBody.items ?? []) as Array<{
+      id: string;
+    }>;
     expect(payments).toHaveLength(1);
 
     // =========================================================================
@@ -222,10 +268,10 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     await page.getByRole("option", { name: /^3000\b/i }).click();
     await jeRows.nth(1).locator('input[type="number"]').nth(2).fill("100");
 
-    const jeIntercept = await interceptDelayedPost(page, "**/api/accounting/journal-entries");
+    const jeIntercept = await interceptControlledPost(page, "**/api/accounting/journal-entries");
     const jeSubmitBtn = jeDialog.getByRole("button", { name: /Post Entry/i });
     await expect(jeSubmitBtn).toBeEnabled();
-    await submitTwiceAndVerifySlowLock(page, jeDialog, jeSubmitBtn);
+    await submitTwiceAndVerifySlowLock(page, jeDialog, jeSubmitBtn, jeIntercept);
 
     await expect(jeDialog).toBeHidden({ timeout: 10_000 });
     await jeIntercept.remove();
@@ -256,9 +302,9 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
 
     await adjDialog.locator('input[type="number"]').fill("20");
 
-    const adjIntercept = await interceptDelayedPost(page, "**/api/adjustments");
+    const adjIntercept = await interceptControlledPost(page, "**/api/adjustments");
     const adjSubmitBtn = adjDialog.getByRole("button", { name: /^Save$/i });
-    await submitTwiceAndVerifySlowLock(page, adjDialog, adjSubmitBtn);
+    await submitTwiceAndVerifySlowLock(page, adjDialog, adjSubmitBtn, adjIntercept);
 
     await expect(adjDialog).toBeHidden({ timeout: 10_000 });
     await adjIntercept.remove();
@@ -302,9 +348,9 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     const posDialog = page.getByRole("dialog");
     await expect(posDialog).toBeVisible();
 
-    const posIntercept = await interceptDelayedPost(page, "**/api/pos/checkout");
+    const posIntercept = await interceptControlledPost(page, "**/api/pos/checkout");
     const completeSaleBtn = posDialog.getByRole("button", { name: /Complete Sale/i });
-    await submitTwiceAndVerifySlowLock(page, posDialog, completeSaleBtn);
+    await submitTwiceAndVerifySlowLock(page, posDialog, completeSaleBtn, posIntercept);
 
     // Wait for thermal receipt to confirm checkout completed cleanly
     await expect(page.locator("#pos-thermal-receipt")).toBeVisible({ timeout: 10_000 });
@@ -318,7 +364,6 @@ test.describe("Double-Click & Slow-API Idempotency E2E (3.4s Delayed Backend)", 
     const receipts = (receiptsBody.receipts ?? receiptsBody.items ?? []) as Array<{ id: string }>;
     expect(receipts).toHaveLength(1);
 
-    // Unused variable guard (productId was verified via stock adjustment & POS)
     expect(productId).toBeTruthy();
     expect(customerId).toBeTruthy();
     expect(pageErrors).toEqual([]);

@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/restore-db.sh [--yes|-y] [--uploads <uploads.tar.gz>] [--uploads-volume <vol> | --uploads-dir <dir>] <backup-file>
+Usage: scripts/restore-db.sh [--yes|-y] [--uploads <uploads.tar.gz>] [--uploads-volume <vol> | --uploads-dir <dir>] [--restart-compose <compose-file>] <backup-file>
 
 Restores a PostgreSQL backup (.dump, .sql.gz, or .sql) into TARGET_DATABASE_URL
 or DATABASE_URL, and optionally restores a companion erp_uploads (.tar.gz) archive
@@ -19,10 +19,12 @@ Required environment variable:
   TARGET_DATABASE_URL    Target PostgreSQL URL (falls back to DATABASE_URL in env;
                          intentionally does NOT auto-read backend/.env)
 
-Optional uploads restore options/env vars:
-  --uploads <file>       Companion erp_uploads_*.tar.gz archive (or UPLOADS_ARCHIVE)
-  --uploads-volume <vol> Target Docker volume name (or UPLOADS_VOLUME; auto-detects *erp_uploads)
-  --uploads-dir <dir>    Target host directory (or STORAGE_LOCAL_DIR)
+Optional uploads & restart options/env vars:
+  --uploads <file>               Companion erp_uploads_*.tar.gz archive (or UPLOADS_ARCHIVE)
+  --uploads-volume <vol>         Target Docker volume name (or UPLOADS_VOLUME; auto-detects *erp_uploads)
+  --uploads-dir <dir>            Target host directory (or STORAGE_LOCAL_DIR)
+  --restart-compose <file>       Restart backend container via 'docker compose -f <file> restart backend'
+                                 after restore (or RESTORE_RESTART_COMPOSE) to clear in-process caches
 EOF
 }
 
@@ -31,6 +33,7 @@ BACKUP_FILE=""
 UPLOADS_ARCHIVE="${UPLOADS_ARCHIVE:-}"
 UPLOADS_VOLUME="${UPLOADS_VOLUME:-}"
 UPLOADS_DIR="${STORAGE_LOCAL_DIR:-}"
+RESTART_COMPOSE="${RESTORE_RESTART_COMPOSE:-}"
 
 while (( $# > 0 )); do
   case "$1" in
@@ -48,6 +51,10 @@ while (( $# > 0 )); do
       ;;
     --uploads-dir)
       UPLOADS_DIR="${2:-}"
+      shift 2
+      ;;
+    --restart-compose)
+      RESTART_COMPOSE="${2:-}"
       shift 2
       ;;
     -h|--help)
@@ -288,3 +295,15 @@ if [[ -n "$UPLOADS_ARCHIVE" ]]; then
 fi
 
 echo "Database restore completed successfully into $REDACTED_TARGET"
+if [[ -n "$RESTART_COMPOSE" ]]; then
+  echo "Restarting backend service via docker compose -f '$RESTART_COMPOSE' to clear in-process caches..."
+  docker compose -f "$RESTART_COMPOSE" up -d --force-recreate backend
+  echo "Backend service restarted cleanly. Verify readiness via GET /ready."
+else
+  echo ""
+  echo "IMPORTANT — REQUIRED POST-RESTORE STEP:"
+  echo "  Restart every running backend process/container so in-process caches"
+  echo "  (accounting defaults guard & permission matrix) are cleared cleanly:"
+  echo "    docker compose -f docker-compose.prod.yml up -d --force-recreate backend"
+  echo "  Then verify GET /ready returns HTTP 200."
+fi

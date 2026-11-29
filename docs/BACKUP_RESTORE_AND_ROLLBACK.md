@@ -81,6 +81,8 @@ The drill prints RPO (backup age in hours), RTO (restore + verification seconds)
 
 > [!WARNING]
 > `scripts/restore-db.sh` runs `pg_restore --clean --if-exists --single-transaction --exit-on-error` (destructive). It intentionally refuses to auto-read `backend/.env` and requires `TARGET_DATABASE_URL` (or `DATABASE_URL`) in the environment plus `--yes`, `RESTORE_CONFIRM=YES`, or typing `RESTORE` interactively.
+>
+> **Mandatory backend restart after any restore or external DB reset:** The backend keeps an in-process per-company accounting defaults guard and a short-lived permission matrix cache. You **must** stop the backend before restoring (or restart every backend replica immediately after any `pg_restore`, Neon branch restore/PITR, or external database reset/truncate) so in-process caches are cleared and baseline accounting defaults are re-verified against the restored database on startup.
 
 ### Full Production Restore (Database + `erp_uploads` Volume)
 
@@ -89,14 +91,15 @@ The drill prints RPO (backup age in hours), RTO (restore + verification seconds)
 docker compose -f docker-compose.prod.yml stop backend
 
 # 2. Restore PostgreSQL and the paired erp_uploads Docker volume
+#    (Optionally pass --restart-compose docker-compose.prod.yml to restart backend automatically)
 TARGET_DATABASE_URL="${DIRECT_DATABASE_URL:-$DATABASE_URL}" \
 bash scripts/restore-db.sh \
   --uploads /var/backups/count-it-keep-it/erp_uploads_YYYYMMDDTHHMMSSZ.tar.gz \
   --uploads-volume erp_uploads \
   /var/backups/count-it-keep-it/erp_backup_YYYYMMDDTHHMMSSZ.dump
 
-# 3. Start backend and verify readiness
-docker compose -f docker-compose.prod.yml up -d backend
+# 3. Start (or restart) backend to clear in-process caches and verify readiness
+docker compose -f docker-compose.prod.yml up -d --force-recreate backend
 curl -fsS http://127.0.0.1:3001/api/health/ready
 ```
 

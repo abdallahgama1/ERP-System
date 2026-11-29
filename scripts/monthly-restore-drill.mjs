@@ -426,6 +426,8 @@ export async function runMonthlyRestoreDrill(options = {}) {
           verified: uploadsVerified,
           extractedFiles: uploadsFileCount,
         },
+        postRestoreAction:
+          "REQUIRED FOR PRODUCTION RESTORES: Restart every running backend process/container after pg_restore (e.g. `docker compose -f docker-compose.prod.yml up -d --force-recreate backend`) to clear in-process accounting-defaults and permission caches. This drill verified against a fresh process.",
         verification,
       };
 

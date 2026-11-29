@@ -57,6 +57,7 @@ All HTTP requests receive a sanitized `x-request-id` correlation header echoed i
      ```
 3. **Restore & Verification ([restore-db.sh](file:///c:/Users/mohamed/Desktop/count-it-keep-it/scripts/restore-db.sh)):**
    - Validates `.sha256` checksums (and transparently decrypts `.enc` files when `BACKUP_ENCRYPTION_KEY` is set) before restoring into a target database and uploads directory.
+   - **Mandatory Restart:** Always restart every backend process/container (`docker compose -f docker-compose.prod.yml restart backend`, or pass `--restart-compose docker-compose.prod.yml` to `restore-db.sh`) after any database restore, Neon branch restore/PITR, or external DB reset/truncate so in-process accounting-defaults and permission caches are cleared cleanly.
 4. **Monthly Off-Site Restore Drill (`npm run drill:restore` / [monthly-restore-drill.mjs](file:///c:/Users/mohamed/Desktop/count-it-keep-it/scripts/monthly-restore-drill.mjs)):**
    - Downloads the latest encrypted off-site backup from S3/R2/MinIO (or `--local-dir <dir>`), decrypts with `BACKUP_ENCRYPTION_KEY`, verifies SHA-256 checksums, restores into an ephemeral scratch PostgreSQL 18 container, runs Drizzle migrations, and verifies **all 8 reconciliation controls**, **accounting setup health (28/28)**, and the **audit-log SHA-256 hash chain**.
    - Scheduled monthly via [count-it-keep-it-restore-drill.timer](file:///c:/Users/mohamed/Desktop/count-it-keep-it/deploy/systemd/count-it-keep-it-restore-drill.timer) or run manually: `npm run drill:restore`.
