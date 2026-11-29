@@ -29,8 +29,10 @@ import {
   deletePurchaseOrder,
   deleteVendor,
   issuePurchaseOrder,
+  listPurchaseOrderOptions,
   listPurchaseOrders,
   listPurchaseReceives,
+  listVendorOptions,
   listVendors,
   updatePurchaseOrder,
   updateVendor,
@@ -40,6 +42,10 @@ import { actorCompanyId, parseOrThrow } from "../services/stock-locks.ts";
 
 export async function purchaseRoutes(app: FastifyInstance): Promise<void> {
   // ---------------- Vendors ----------------
+  app.get("/api/vendors/options", { preHandler: requirePermission("purchases", "view") }, async (req) => {
+    return listVendorOptions(getDb(), req.authUser!, req.query as Record<string, unknown>);
+  });
+
   app.get("/api/vendors", { preHandler: requirePermission("purchases", "view") }, async (req) => {
     return listVendors(getDb(), req.authUser!, req.query as Record<string, unknown>);
   });
@@ -67,6 +73,10 @@ export async function purchaseRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------------- Purchase Orders ----------------
+  app.get("/api/purchase-orders/options", { preHandler: requirePermission("purchases", "view") }, async (req) => {
+    return listPurchaseOrderOptions(getDb(), req.authUser!, req.query as Record<string, unknown>);
+  });
+
   app.get("/api/purchase-orders", { preHandler: requirePermission("purchases", "view") }, async (req) => {
     return listPurchaseOrders(getDb(), req.authUser!, req.query as Record<string, unknown>);
   });

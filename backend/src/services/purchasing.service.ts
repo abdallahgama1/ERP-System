@@ -3,9 +3,12 @@ import type { z } from "zod";
 import {
   buildOffsetPageInfo,
   calculateLineAmounts,
+  optionsQuerySchema,
   purchaseOrdersListQuerySchema,
   resolveSearchTerm,
   vendorsListQuerySchema,
+  type PurchaseOrderOptionDto,
+  type VendorOptionDto,
   type poSchema,
   type receiveSchema,
   type vendorSchema,
@@ -27,6 +30,7 @@ import { checkApprovalRequired, createApprovalRequest } from "./approvals.servic
 import { postMappedJournal } from "./gl.service.ts";
 import { receiveTrackedStock } from "./lots-serials.service.ts";
 import {
+  buildBranchScopeCondition,
   groupByKey,
   listBranchScoped,
   listBranchScopedPaginated,
@@ -76,7 +80,7 @@ export async function listVendors(
         ? vendors.code
         : vendors.createdAt;
 
-  const items = await db
+  const rawItems = await db
     .select()
     .from(vendors)
     .where(whereClause)
@@ -84,8 +88,118 @@ export async function listVendors(
     .limit(query.pageSize)
     .offset((query.page - 1) * query.pageSize);
 
+  const pageVendorIds = rawItems.map((v) => v.id);
+  const payablesMap = new Map<string, number>();
+  if (pageVendorIds.length > 0) {
+    const apConds: SQL[] = [
+      eq(vendorBills.companyId, companyId),
+      inArray(vendorBills.vendorId, pageVendorIds),
+      sql`${vendorBills.status} <> 'Cancelled'`,
+    ];
+    const scopeCond = buildBranchScopeCondition(vendorBills.branchId, actor);
+    if (scopeCond !== "EMPTY") {
+      if (scopeCond) apConds.push(scopeCond);
+      const apRows = await db
+        .select({
+          vendorId: vendorBills.vendorId,
+          balance: sql<string>`coalesce(sum(greatest(${vendorBills.totalAmount} - ${vendorBills.paidAmount}, 0)), 0)`,
+        })
+        .from(vendorBills)
+        .where(and(...apConds))
+        .groupBy(vendorBills.vendorId);
+      for (const r of apRows) {
+        payablesMap.set(r.vendorId, num(r.balance));
+      }
+    }
+  }
+
+  const items = rawItems.map((v) => ({
+    ...v,
+    payablesBalance: payablesMap.get(v.id) ?? 0,
+  }));
+
   const pageInfo = buildOffsetPageInfo(query.page, query.pageSize, total);
   return { items, vendors: items, pageInfo };
+}
+
+export async function listVendorOptions(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: Record<string, unknown>
+): Promise<{ items: VendorOptionDto[]; limit: number }> {
+  const companyId = actorCompanyId(actor);
+  const parsed = optionsQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) {
+    throw new AppError(400, parsed.error.issues[0]?.message ?? "Invalid options query", "VALIDATION_ERROR");
+  }
+  const query = parsed.data;
+  const conds: SQL[] = [eq(vendors.companyId, companyId)];
+  const term = resolveSearchTerm(query);
+  if (term) {
+    const pattern = `%${term}%`;
+    conds.push(or(ilike(vendors.name, pattern), ilike(vendors.code, pattern))!);
+  }
+
+  const rows = await db
+    .select({
+      id: vendors.id,
+      code: vendors.code,
+      name: vendors.name,
+      currency: vendors.currency,
+      paymentTermsDays: vendors.paymentTermsDays,
+    })
+    .from(vendors)
+    .where(and(...conds))
+    .orderBy(asc(vendors.name), asc(vendors.id))
+    .limit(query.limit);
+
+  return { items: rows, limit: query.limit };
+}
+
+export async function listPurchaseOrderOptions(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: Record<string, unknown>
+): Promise<{ items: PurchaseOrderOptionDto[]; limit: number }> {
+  const companyId = actorCompanyId(actor);
+  const parsed = optionsQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) {
+    throw new AppError(400, parsed.error.issues[0]?.message ?? "Invalid options query", "VALIDATION_ERROR");
+  }
+  const query = parsed.data;
+  if (query.branchId) {
+    assertBranchAccess(actor, query.branchId);
+    await assertBranchInCompany(db, query.branchId, companyId);
+  }
+  const scopeCond = buildBranchScopeCondition(purchaseOrders.branchId, actor, query.branchId);
+  if (scopeCond === "EMPTY") {
+    return { items: [], limit: query.limit };
+  }
+  const conds: SQL[] = [eq(purchaseOrders.companyId, companyId)];
+  if (scopeCond) conds.push(scopeCond);
+  if (query.vendorId) conds.push(eq(purchaseOrders.vendorId, query.vendorId));
+  if (query.status) {
+    conds.push(eq(purchaseOrders.status, query.status as typeof purchaseOrders.$inferSelect.status));
+  }
+  const term = resolveSearchTerm(query);
+  if (term) {
+    conds.push(ilike(purchaseOrders.poNumber, `%${term}%`));
+  }
+
+  const rows = await db
+    .select({
+      id: purchaseOrders.id,
+      poNumber: purchaseOrders.poNumber,
+      vendorId: purchaseOrders.vendorId,
+      branchId: purchaseOrders.branchId,
+      status: purchaseOrders.status,
+    })
+    .from(purchaseOrders)
+    .where(and(...conds))
+    .orderBy(desc(purchaseOrders.createdAt), desc(purchaseOrders.id))
+    .limit(query.limit);
+
+  return { items: rows, limit: query.limit };
 }
 
 export async function createVendor(

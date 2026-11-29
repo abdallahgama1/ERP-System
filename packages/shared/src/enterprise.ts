@@ -38,8 +38,8 @@ export type ApprovalDecisionInput = z.input<typeof approvalDecisionSchema>;
 // Wave 1: Multi-Company / Multi-Entity Tenancy
 // ============================================================================
 
-export const DEFAULT_COMPANY_ID = "00000000-0000-4000-8000-000000000001";
-export const DEFAULT_COMPANY_CODE = "COMP-01";
+import { DEFAULT_COMPANY_CODE, DEFAULT_COMPANY_ID } from "./constants.ts";
+export { DEFAULT_COMPANY_CODE, DEFAULT_COMPANY_ID };
 
 export const createCompanySchema = z.object({
   code: z

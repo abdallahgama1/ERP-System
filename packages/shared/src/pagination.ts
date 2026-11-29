@@ -149,3 +149,67 @@ export function buildOffsetPageInfo(page: number, pageSize: number, total: numbe
     hasPrev: page > 1,
   };
 }
+
+// ============================================================================
+// Lightweight Dropdown Options Contracts (Hard Row Limit, Limited Fields Only)
+// ============================================================================
+
+export const OPTIONS_DEFAULT_LIMIT = 50;
+export const OPTIONS_MAX_LIMIT = 100;
+
+export const optionsQuerySchema = z.object({
+  q: optionalSearchQuery,
+  search: optionalSearchQuery,
+  branchId: optionalUuidQuery,
+  customerId: optionalUuidQuery,
+  vendorId: optionalUuidQuery,
+  status: optionalFilterQuery,
+  limit: z.coerce.number().int().min(1).max(OPTIONS_MAX_LIMIT).optional().default(OPTIONS_DEFAULT_LIMIT),
+});
+export type OptionsQuery = z.infer<typeof optionsQuerySchema>;
+
+export interface CustomerOptionDto {
+  id: string;
+  code: string;
+  name: string;
+  currency: string;
+  paymentTermsDays: number;
+}
+
+export interface VendorOptionDto {
+  id: string;
+  code: string;
+  name: string;
+  currency: string;
+  paymentTermsDays: number;
+}
+
+export interface ProductOptionDto {
+  id: string;
+  sku: string;
+  barcode: string | null;
+  name: string;
+  unit: string;
+  sellingPrice: number;
+  itemType: "stock" | "non_stock" | "service" | "manufactured";
+  trackingMode: "none" | "lot" | "serial";
+  requiresExpiry: boolean;
+  pickingStrategy: "FEFO" | "FIFO" | "LIFO";
+  availableQty?: number;
+}
+
+export interface SalesOrderOptionDto {
+  id: string;
+  soNumber: string;
+  customerId: string;
+  branchId: string;
+  status: string;
+}
+
+export interface PurchaseOrderOptionDto {
+  id: string;
+  poNumber: string;
+  vendorId: string;
+  branchId: string;
+  status: string;
+}

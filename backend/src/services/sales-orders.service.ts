@@ -4,8 +4,11 @@ import {
   buildOffsetPageInfo,
   calculateLineAmounts,
   customersListQuerySchema,
+  optionsQuerySchema,
   resolveSearchTerm,
   salesOrdersListQuerySchema,
+  type CustomerOptionDto,
+  type SalesOrderOptionDto,
   type customerSchema,
   type fulfillSalesOrderSchema,
   type salesOrderSchema,
@@ -23,7 +26,12 @@ import type { AppDatabase } from "../db/index.ts";
 import { assertBranchAccess } from "../middleware/auth.ts";
 import { assertCustomerCreditLimit } from "./credit-limit.service.ts";
 import { postMappedJournal } from "./gl.service.ts";
-import { groupByKey, listBranchScopedPaginated, parseOffsetQueryOrThrow } from "./query-helpers.ts";
+import {
+  buildBranchScopeCondition,
+  groupByKey,
+  listBranchScopedPaginated,
+  parseOffsetQueryOrThrow,
+} from "./query-helpers.ts";
 import {
   actorCompanyId,
   applyBranchStockMovement,
@@ -76,12 +84,115 @@ export async function listCustomers(
     .limit(query.pageSize)
     .offset((query.page - 1) * query.pageSize);
 
+  const pageCustomerIds = list.map((c) => c.id);
+  const receivablesMap = new Map<string, number>();
+  if (pageCustomerIds.length > 0) {
+    const arConds: SQL[] = [
+      eq(salesInvoices.companyId, companyId),
+      inArray(salesInvoices.customerId, pageCustomerIds),
+      sql`${salesInvoices.status} <> 'Cancelled'`,
+    ];
+    const scopeCond = buildBranchScopeCondition(salesInvoices.branchId, actor);
+    if (scopeCond !== "EMPTY") {
+      if (scopeCond) arConds.push(scopeCond);
+      const arRows = await db
+        .select({
+          customerId: salesInvoices.customerId,
+          balance: sql<string>`coalesce(sum(greatest(${salesInvoices.totalAmount} - ${salesInvoices.paidAmount} - ${salesInvoices.creditAppliedAmount} - ${salesInvoices.retainerAppliedAmount}, 0)), 0)`,
+        })
+        .from(salesInvoices)
+        .where(and(...arConds))
+        .groupBy(salesInvoices.customerId);
+      for (const r of arRows) {
+        receivablesMap.set(r.customerId, num(r.balance));
+      }
+    }
+  }
+
   const items = list.map((c) => ({
     ...c,
     creditLimit: c.creditLimit === null ? null : num(c.creditLimit),
+    receivablesBalance: receivablesMap.get(c.id) ?? 0,
   }));
   const pageInfo = buildOffsetPageInfo(query.page, query.pageSize, total);
   return { items, customers: items, pageInfo };
+}
+
+export async function listCustomerOptions(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: Record<string, unknown>
+): Promise<{ items: CustomerOptionDto[]; limit: number }> {
+  const companyId = actorCompanyId(actor);
+  const parsed = optionsQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) {
+    throw new AppError(400, parsed.error.issues[0]?.message ?? "Invalid options query", "VALIDATION_ERROR");
+  }
+  const query = parsed.data;
+  const conds: SQL[] = [eq(customers.companyId, companyId)];
+  const term = resolveSearchTerm(query);
+  if (term) {
+    const pattern = `%${term}%`;
+    conds.push(or(ilike(customers.name, pattern), ilike(customers.code, pattern))!);
+  }
+  const rows = await db
+    .select({
+      id: customers.id,
+      code: customers.code,
+      name: customers.name,
+      currency: customers.currency,
+      paymentTermsDays: customers.paymentTermsDays,
+    })
+    .from(customers)
+    .where(and(...conds))
+    .orderBy(asc(customers.name), asc(customers.id))
+    .limit(query.limit);
+
+  return { items: rows, limit: query.limit };
+}
+
+export async function listSalesOrderOptions(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: Record<string, unknown>
+): Promise<{ items: SalesOrderOptionDto[]; limit: number }> {
+  const companyId = actorCompanyId(actor);
+  const parsed = optionsQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) {
+    throw new AppError(400, parsed.error.issues[0]?.message ?? "Invalid options query", "VALIDATION_ERROR");
+  }
+  const query = parsed.data;
+  if (query.branchId) {
+    assertBranchAccess(actor, query.branchId);
+    await assertBranchInCompany(db, query.branchId, companyId);
+  }
+  const scopeCond = buildBranchScopeCondition(salesOrders.branchId, actor, query.branchId);
+  if (scopeCond === "EMPTY") {
+    return { items: [], limit: query.limit };
+  }
+  const conds: SQL[] = [eq(salesOrders.companyId, companyId)];
+  if (scopeCond) conds.push(scopeCond);
+  if (query.customerId) conds.push(eq(salesOrders.customerId, query.customerId));
+  if (query.status) conds.push(eq(salesOrders.status, query.status as typeof salesOrders.$inferSelect.status));
+  const term = resolveSearchTerm(query);
+  if (term) {
+    conds.push(ilike(salesOrders.soNumber, `%${term}%`));
+  }
+
+  const rows = await db
+    .select({
+      id: salesOrders.id,
+      soNumber: salesOrders.soNumber,
+      customerId: salesOrders.customerId,
+      branchId: salesOrders.branchId,
+      status: salesOrders.status,
+    })
+    .from(salesOrders)
+    .where(and(...conds))
+    .orderBy(desc(salesOrders.createdAt), desc(salesOrders.id))
+    .limit(query.limit);
+
+  return { items: rows, limit: query.limit };
 }
 
 export async function createCustomer(

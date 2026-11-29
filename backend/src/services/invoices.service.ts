@@ -1,6 +1,7 @@
-import { and, asc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import type { z } from "zod";
 import {
+  buildOffsetPageInfo,
   calculateLineAmounts,
   offsetPageQuerySchema,
   type SalesInvoiceStatusShared,
@@ -22,7 +23,7 @@ import { assertNoDuplicateSalesInvoice } from "./duplicate-guard.ts";
 import { applyInvoiceEInvoiceMetadata } from "./einvoicing.service.ts";
 import { getGlAccountMap, postMappedJournal, reverseJournalEntriesForSource } from "./gl.service.ts";
 import { consumeTrackedStock, linkConsumedAllocations } from "./lots-serials.service.ts";
-import { groupByKey, listBranchScopedPaginated } from "./query-helpers.ts";
+import { buildBranchScopeCondition, groupByKey } from "./query-helpers.ts";
 import {
   actorCompanyId,
   applyBranchStockMovement,
@@ -93,31 +94,59 @@ export async function listSalesInvoices(
     }
   }
 
-  const { rows, pageInfo } = await listBranchScopedPaginated(
-    db,
-    salesInvoices,
-    salesInvoices.branchId,
-    salesInvoices.createdAt,
-    salesInvoices.id,
-    actor,
-    {
-      page,
-      pageSize,
-      requestedBranchId: query.branchId,
-      extraConditions,
-    }
-  );
-  const headers = rows as Array<typeof salesInvoices.$inferSelect>;
-  if (headers.length === 0) return { items: [], pageInfo };
+  const scopeCond = buildBranchScopeCondition(salesInvoices.branchId, actor, query.branchId);
+  if (scopeCond === "EMPTY") {
+    return { items: [], pageInfo: buildOffsetPageInfo(page, pageSize, 0) };
+  }
 
-  const lines = await db
-    .select()
+  const whereConds: SQL[] = [eq(salesInvoices.companyId, companyId)];
+  if (scopeCond) whereConds.push(scopeCond);
+  whereConds.push(...extraConditions);
+  const whereClause = and(...whereConds);
+
+  const [[countRow], headerRows] = await Promise.all([
+    db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(salesInvoices)
+      .where(whereClause),
+    db
+      .select({
+        inv: salesInvoices,
+        customerName: customers.name,
+        soNumber: salesOrders.soNumber,
+      })
+      .from(salesInvoices)
+      .leftJoin(customers, and(eq(customers.id, salesInvoices.customerId), eq(customers.companyId, companyId)))
+      .leftJoin(salesOrders, and(eq(salesOrders.id, salesInvoices.soId), eq(salesOrders.companyId, companyId)))
+      .where(whereClause)
+      .orderBy(desc(salesInvoices.createdAt), desc(salesInvoices.id))
+      .limit(pageSize)
+      .offset((page - 1) * pageSize),
+  ]);
+
+  const pageInfo = buildOffsetPageInfo(page, pageSize, countRow?.total ?? 0);
+  if (headerRows.length === 0) return { items: [], pageInfo };
+
+  const lineRows = await db
+    .select({
+      line: salesInvoiceLines,
+      productName: products.name,
+      productSku: products.sku,
+    })
     .from(salesInvoiceLines)
-    .where(inArray(salesInvoiceLines.invoiceId, headers.map((h) => h.id)));
-  const linesMap = groupByKey(lines, (l) => l.invoiceId);
+    .leftJoin(products, and(eq(products.id, salesInvoiceLines.productId), eq(products.companyId, companyId)))
+    .where(
+      inArray(
+        salesInvoiceLines.invoiceId,
+        headerRows.map((h) => h.inv.id)
+      )
+    );
+  const linesMap = groupByKey(lineRows, (r) => r.line.invoiceId);
 
-  const items = headers.map((inv) => ({
+  const items = headerRows.map(({ inv, customerName, soNumber }) => ({
     ...inv,
+    customerName: customerName ?? "",
+    soNumber: soNumber ?? null,
     fxRate: num(inv.fxRate),
     subtotal: num(inv.subtotal),
     taxTotal: num(inv.taxTotal),
@@ -128,8 +157,10 @@ export async function listSalesInvoices(
     invoiceDate: inv.invoiceDate.toISOString(),
     dueDate: inv.dueDate.toISOString(),
     createdAt: inv.createdAt.toISOString(),
-    lines: (linesMap.get(inv.id) ?? []).map((l) => ({
+    lines: (linesMap.get(inv.id) ?? []).map(({ line: l, productName, productSku }) => ({
       ...l,
+      productName: productName ?? l.description ?? "",
+      productSku: productSku ?? "",
       quantity: num(l.quantity),
       unitPrice: num(l.unitPrice),
       unitCostSnapshot: num(l.unitCostSnapshot),

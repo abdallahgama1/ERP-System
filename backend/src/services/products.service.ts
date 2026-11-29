@@ -2,8 +2,10 @@ import { and, asc, desc, eq, ilike, inArray, or, sql, type SQL } from "drizzle-o
 import type { z } from "zod";
 import {
   buildOffsetPageInfo,
+  optionsQuerySchema,
   productsListQuerySchema,
   resolveSearchTerm,
+  type ProductOptionDto,
   type adjustBranchLevelSchema,
   type createProductSchema,
   type updateProductSchema,
@@ -42,6 +44,89 @@ function productAuditSnapshot(p: typeof products.$inferSelect): Record<string, u
     minStockLevel: num(p.minStockLevel),
     isActive: p.isActive,
   };
+}
+
+export async function listProductOptions(
+  db: AppDatabase,
+  actor: RequestActor,
+  rawQuery?: Record<string, unknown>
+): Promise<{ items: ProductOptionDto[]; limit: number }> {
+  const companyId = actorCompanyId(actor);
+  const parsed = optionsQuerySchema.safeParse(rawQuery ?? {});
+  if (!parsed.success) {
+    throw new AppError(400, parsed.error.issues[0]?.message ?? "Invalid options query", "VALIDATION_ERROR");
+  }
+  const query = parsed.data;
+  if (query.branchId) {
+    assertBranchAccess(actor, query.branchId);
+    await assertBranchInCompany(db, query.branchId, companyId);
+  }
+
+  const conds: SQL[] = [eq(products.companyId, companyId), eq(products.isActive, true)];
+  const term = resolveSearchTerm(query);
+  if (term) {
+    const pattern = `%${term}%`;
+    conds.push(
+      or(ilike(products.name, pattern), ilike(products.sku, pattern), ilike(products.barcode, pattern))!
+    );
+  }
+
+  const prodRows = await db
+    .select({
+      id: products.id,
+      sku: products.sku,
+      barcode: products.barcode,
+      name: products.name,
+      unit: products.unit,
+      sellingPrice: products.sellingPrice,
+      itemType: products.itemType,
+      trackingMode: products.trackingMode,
+      trackLots: products.trackLots,
+      trackSerials: products.trackSerials,
+      requiresExpiry: products.requiresExpiry,
+      pickingStrategy: products.pickingStrategy,
+    })
+    .from(products)
+    .where(and(...conds))
+    .orderBy(asc(products.name), asc(products.id))
+    .limit(query.limit);
+
+  let qtyByProduct: Map<string, number> | null = null;
+  if (query.branchId && prodRows.length > 0) {
+    const bpRows = await db
+      .select({
+        productId: branchProducts.productId,
+        qtyOnHand: branchProducts.qtyOnHand,
+      })
+      .from(branchProducts)
+      .where(
+        and(
+          eq(branchProducts.companyId, companyId),
+          eq(branchProducts.branchId, query.branchId),
+          inArray(
+            branchProducts.productId,
+            prodRows.map((p) => p.id)
+          )
+        )
+      );
+    qtyByProduct = new Map(bpRows.map((r) => [r.productId, num(r.qtyOnHand)]));
+  }
+
+  const items: ProductOptionDto[] = prodRows.map((p) => ({
+    id: p.id,
+    sku: p.sku,
+    barcode: p.barcode,
+    name: p.name,
+    unit: p.unit,
+    sellingPrice: num(p.sellingPrice),
+    itemType: p.itemType,
+    trackingMode: resolveProductTrackingMode(p),
+    requiresExpiry: p.requiresExpiry,
+    pickingStrategy: p.pickingStrategy,
+    ...(qtyByProduct ? { availableQty: qtyByProduct.get(p.id) ?? 0 } : {}),
+  }));
+
+  return { items, limit: query.limit };
 }
 
 export async function listProducts(

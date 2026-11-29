@@ -16,6 +16,7 @@ import {
   createProduct,
   deleteProduct,
   getProductById,
+  listProductOptions,
   listProducts,
   updateProduct,
 } from "../services/products.service.ts";
@@ -31,6 +32,10 @@ import {
 
 export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // ---------------- Products ----------------
+  app.get("/api/products/options", { preHandler: requirePermission("products", "view") }, async (req) => {
+    return listProductOptions(getDb(), req.authUser!, req.query as Record<string, unknown>);
+  });
+
   app.get("/api/products", { preHandler: requirePermission("products", "view") }, async (req) => {
     return listProducts(getDb(), req.authUser!, req.query as Record<string, unknown>);
   });

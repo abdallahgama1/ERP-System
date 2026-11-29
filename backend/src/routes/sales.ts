@@ -43,7 +43,9 @@ import {
   deleteCustomer,
   deleteSalesOrder,
   fulfillSalesOrder,
+  listCustomerOptions,
   listCustomers,
+  listSalesOrderOptions,
   listSalesOrders,
   updateCustomer,
   updateSalesOrder,
@@ -52,6 +54,10 @@ import { actorCompanyId, parseOrThrow } from "../services/stock-locks.ts";
 
 export async function salesRoutes(app: FastifyInstance): Promise<void> {
   // ---------------- Customers ----------------
+  app.get("/api/customers/options", { preHandler: requirePermission("sales", "view") }, async (req) => {
+    return listCustomerOptions(getDb(), req.authUser!, req.query as Record<string, unknown>);
+  });
+
   app.get("/api/customers", { preHandler: requirePermission("sales", "view") }, async (req) => {
     return listCustomers(getDb(), req.authUser!, req.query as Record<string, unknown>);
   });
@@ -79,6 +85,10 @@ export async function salesRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // ---------------- Sales Orders ----------------
+  app.get("/api/sales-orders/options", { preHandler: requirePermission("sales", "view") }, async (req) => {
+    return listSalesOrderOptions(getDb(), req.authUser!, req.query as Record<string, unknown>);
+  });
+
   app.get("/api/sales-orders", { preHandler: requirePermission("sales", "view") }, async (req) => {
     return listSalesOrders(getDb(), req.authUser!, req.query as Record<string, unknown>);
   });
