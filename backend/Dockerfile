@@ -20,13 +20,16 @@ RUN npm --prefix packages/shared run typecheck \
 FROM node:22-alpine AS runtime
 WORKDIR /app
 
+RUN apk upgrade --no-cache
+
 COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY backend/package.json ./backend/
 COPY frontend/package.json ./frontend/
 
 RUN npm ci --omit=dev --workspace=@erp/shared --workspace=erp-backend --include-workspace-root=false \
-  && npm cache clean --force
+  && npm cache clean --force \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /root/.npm
 
 COPY --from=builder --chown=node:node /app/backend/dist ./backend/dist
 COPY --from=builder --chown=node:node /app/backend/drizzle/migrations ./backend/drizzle/migrations
