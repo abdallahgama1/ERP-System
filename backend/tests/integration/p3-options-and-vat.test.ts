@@ -735,4 +735,228 @@ describeWithDb("Run P3: RBAC Options Endpoints & VAT Return Half-Cent Rounding",
     expect(Math.abs(report.totalOutputVat - report.glOutputVatBalance)).toBeLessThanOrEqual(0.01);
     expect(Math.abs(report.totalInputVat - report.glInputVatBalance)).toBeLessThanOrEqual(0.01);
   });
+
+  it("3. 500 customers: includeIds preserves selected entity outside first 100 and list/detail return customer names", async () => {
+    const schema = await import("../../drizzle/schema.ts");
+    const { DEFAULT_COMPANY_ID } = await import("@erp/shared");
+
+    const rows = Array.from({ length: 500 }, (_, idx) => {
+      const n = idx + 1;
+      const padded = String(n).padStart(3, "0");
+      const isZeta = n >= 450;
+      return {
+        companyId: DEFAULT_COMPANY_ID,
+        code: `CUS-500-${padded}`,
+        name: isZeta ? `Zeta Customer ${padded}` : `Alpha Customer ${padded}`,
+        email: `cust500-${padded}@test.local`,
+        currency: "USD",
+        paymentTermsDays: 30,
+      };
+    });
+    const inserted = await db.insert(schema.customers).values(rows).returning({
+      id: schema.customers.id,
+      name: schema.customers.name,
+    });
+    const customer450 = inserted.find((c) => c.name === "Zeta Customer 450")!;
+    expect(customer450).toBeDefined();
+
+    // First 100 options alphabetically (all Alpha Customers) must NOT include Zeta Customer 450
+    const first100Res = await app.inject({
+      method: "GET",
+      url: "/api/customers/options?limit=100",
+      headers: adminHeaders,
+    });
+    expect(first100Res.statusCode).toBe(200);
+    const first100 = first100Res.json().items as Array<{ id: string; name: string }>;
+    expect(first100).toHaveLength(100);
+    expect(first100.some((c) => c.id === customer450.id)).toBe(false);
+
+    // includeIds guarantees Zeta Customer 450 is returned for edit/detail dropdown hydration
+    const withIncludeRes = await app.inject({
+      method: "GET",
+      url: `/api/customers/options?limit=100&includeIds=${customer450.id}`,
+      headers: adminHeaders,
+    });
+    expect(withIncludeRes.statusCode).toBe(200);
+    const withInclude = withIncludeRes.json().items as Array<{ id: string; name: string }>;
+    expect(withInclude.some((c) => c.id === customer450.id && c.name === "Zeta Customer 450")).toBe(true);
+
+    // Search-as-you-type matches Zeta Customer 450 cleanly
+    const searchRes = await app.inject({
+      method: "GET",
+      url: "/api/customers/options?q=Zeta Customer 450&limit=100",
+      headers: adminHeaders,
+    });
+    expect(searchRes.statusCode).toBe(200);
+    const searchItems = searchRes.json().items as Array<{ id: string; name: string }>;
+    expect(searchItems.map((c) => c.name)).toContain("Zeta Customer 450");
+
+    // Cross-company isolation on includeIds
+    const comp2Res = await app.inject({
+      method: "POST",
+      url: "/api/companies",
+      headers: postHeaders(adminHeaders),
+      payload: { code: "OPT500-C2", name: "Isolated Company 500" },
+    });
+    expect(comp2Res.statusCode).toBe(201);
+    const comp2Id = comp2Res.json().company.id as string;
+    const switchRes = await app.inject({
+      method: "POST",
+      url: "/api/auth/switch-company",
+      headers: postHeaders(adminHeaders),
+      payload: { companyId: comp2Id },
+    });
+    expect(switchRes.statusCode).toBe(200);
+    const crossIncludeRes = await app.inject({
+      method: "GET",
+      url: `/api/customers/options?includeIds=${customer450.id}`,
+      headers: adminHeaders,
+    });
+    expect(crossIncludeRes.statusCode).toBe(200);
+    expect((crossIncludeRes.json().items as Array<{ id: string }>).some((c) => c.id === customer450.id)).toBe(false);
+
+    // Switch back to company 1, create product, SO, and Invoice for Zeta Customer 450
+    const backRes = await app.inject({
+      method: "POST",
+      url: "/api/auth/switch-company",
+      headers: postHeaders(adminHeaders),
+      payload: { companyId: DEFAULT_COMPANY_ID },
+    });
+    expect(backRes.statusCode).toBe(200);
+
+    const prodRes = await app.inject({
+      method: "POST",
+      url: "/api/products",
+      headers: postHeaders(adminHeaders),
+      payload: {
+        sku: "P4-SKU-500",
+        name: "P4 Item 500",
+        costPrice: 10,
+        sellingPrice: 50,
+        initialStock: [{ branchId: hqBranchId, quantity: 50, unitCost: 10 }],
+      },
+    });
+    expect(prodRes.statusCode).toBe(201);
+    const prodId = prodRes.json().product.id as string;
+
+    const today = new Date().toISOString().slice(0, 10);
+    const soRes = await app.inject({
+      method: "POST",
+      url: "/api/sales-orders",
+      headers: postHeaders(adminHeaders),
+      payload: {
+        customerId: customer450.id,
+        branchId: hqBranchId,
+        status: "Draft",
+        orderDate: today,
+        lines: [{ productId: prodId, description: "P4 Item 500", quantity: 2, unitPrice: 50, taxRate: 14 }],
+      },
+    });
+    expect(soRes.statusCode).toBe(201);
+    const soId = soRes.json().salesOrder.id as string;
+
+    const invRes = await app.inject({
+      method: "POST",
+      url: "/api/sales-invoices",
+      headers: postHeaders(adminHeaders),
+      payload: {
+        customerId: customer450.id,
+        branchId: hqBranchId,
+        soId,
+        status: "Sent",
+        invoiceDate: today,
+        dueDate: today,
+        lines: [{ productId: prodId, description: "P4 Item 500", quantity: 2, unitPrice: 50, taxRate: 14 }],
+      },
+    });
+    expect(invRes.statusCode).toBe(201);
+    const invId = invRes.json().invoice.id as string;
+
+    // List and detail views both include customerName for customer #450
+    const invListRes = await app.inject({
+      method: "GET",
+      url: "/api/sales-invoices?page=1&pageSize=25",
+      headers: adminHeaders,
+    });
+    expect(invListRes.statusCode).toBe(200);
+    const invRow = (invListRes.json().invoices as Array<{ id: string; customerName: string }>).find(
+      (i) => i.id === invId
+    );
+    expect(invRow?.customerName).toBe("Zeta Customer 450");
+
+    const invDetailRes = await app.inject({
+      method: "GET",
+      url: `/api/sales-invoices/${invId}`,
+      headers: adminHeaders,
+    });
+    expect(invDetailRes.statusCode).toBe(200);
+    expect(invDetailRes.json().invoice.customerName).toBe("Zeta Customer 450");
+
+    const soListRes = await app.inject({
+      method: "GET",
+      url: "/api/sales-orders?page=1&pageSize=25",
+      headers: adminHeaders,
+    });
+    expect(soListRes.statusCode).toBe(200);
+    const soRow = (soListRes.json().salesOrders as Array<{ id: string; customerName: string }>).find(
+      (o) => o.id === soId
+    );
+    expect(soRow?.customerName).toBe("Zeta Customer 450");
+  });
+
+  it("4. Notifications unread-count endpoint tracks unread count accurately before and after reading", async () => {
+    const schema = await import("../../drizzle/schema.ts");
+    const { DEFAULT_COMPANY_ID } = await import("@erp/shared");
+
+    const beforeRes = await app.inject({
+      method: "GET",
+      url: "/api/notifications/unread-count",
+      headers: adminHeaders,
+    });
+    expect(beforeRes.statusCode).toBe(200);
+    expect(beforeRes.json().unreadCount).toBe(0);
+
+    const [insertedNotif] = await db
+      .insert(schema.notifications)
+      .values([
+        {
+          companyId: DEFAULT_COMPANY_ID,
+          type: "overdue_invoice",
+          title: "Test Unread 1",
+          message: "Unread count test 1",
+          branchId: hqBranchId,
+        },
+        {
+          companyId: DEFAULT_COMPANY_ID,
+          type: "overdue_bill",
+          title: "Test Unread 2",
+          message: "Unread count test 2",
+          branchId: hqBranchId,
+        },
+      ])
+      .returning({ id: schema.notifications.id });
+
+    const twoUnreadRes = await app.inject({
+      method: "GET",
+      url: "/api/notifications/unread-count",
+      headers: adminHeaders,
+    });
+    expect(twoUnreadRes.statusCode).toBe(200);
+    expect(twoUnreadRes.json().unreadCount).toBe(2);
+
+    const markOneRes = await app.inject({
+      method: "POST",
+      url: `/api/notifications/${insertedNotif!.id}/read`,
+      headers: postHeaders(adminHeaders),
+    });
+    expect(markOneRes.statusCode).toBe(200);
+
+    const oneUnreadRes = await app.inject({
+      method: "GET",
+      url: "/api/notifications/unread-count",
+      headers: adminHeaders,
+    });
+    expect(oneUnreadRes.statusCode).toBe(200);
+    expect(oneUnreadRes.json().unreadCount).toBe(1);
+  });
 });

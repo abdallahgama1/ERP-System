@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useNavigate } from "react-router-dom";
 import { Bell } from "lucide-react";
@@ -16,13 +16,33 @@ import {
 export function NotificationBell() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { unreadNotificationsCount } = useAuth();
+  const { unreadNotificationsCount, setUnreadNotificationsCount, refreshUnreadNotificationsCount } = useAuth();
   const [open, setOpen] = useState(false);
   const { data } = useNotificationsQuery({ limit: 20, enabled: open });
   const { markRead, markAllRead } = useNotificationMutations();
 
+  // Refresh the lightweight unread-count badge immediately when SSE announces new notifications
+  // even while the dropdown menu remains closed (avoiding eager full list fetches).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onServerEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ type?: string }>).detail;
+      if (detail?.type === "notifications_updated" || detail?.type === "approvals_updated") {
+        void refreshUnreadNotificationsCount();
+      }
+    };
+    window.addEventListener("erp:server-event", onServerEvent);
+    return () => window.removeEventListener("erp:server-event", onServerEvent);
+  }, [refreshUnreadNotificationsCount]);
+
+  useEffect(() => {
+    if (open && data && data.notifications.length < 20) {
+      setUnreadNotificationsCount(data.unreadCount);
+    }
+  }, [open, data, setUnreadNotificationsCount]);
+
   const notifications = data?.notifications ?? [];
-  const unreadCount = data ? data.unreadCount : unreadNotificationsCount;
+  const unreadCount = open && data ? data.unreadCount : unreadNotificationsCount;
   const top = notifications.slice(0, 6);
 
   return (
@@ -33,6 +53,7 @@ export function NotificationBell() {
           {unreadCount > 0 && (
             <Badge
               variant="destructive"
+              data-testid="notification-unread-badge"
               className="absolute -top-1 -end-1 h-5 min-w-5 justify-center rounded-full px-1 text-[10px]"
             >
               {unreadCount > 9 ? "9+" : unreadCount}

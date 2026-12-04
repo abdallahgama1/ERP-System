@@ -134,16 +134,19 @@ export function useNotificationsInfiniteQuery(limit = 30, enabled = true) {
 
 export function useMarkNotificationReadMutation() {
   const queryClient = useQueryClient();
+  const { refreshUnreadNotificationsCount } = useAuth();
   return useMutation({
     mutationFn: (id: string) => apiRequest<{ ok: boolean }>(`/api/notifications/${id}/read`, { method: "POST" }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.notifications });
+      void refreshUnreadNotificationsCount();
     },
   });
 }
 
 export function useMarkAllNotificationsReadMutation() {
   const queryClient = useQueryClient();
+  const { refreshUnreadNotificationsCount } = useAuth();
   return useMutation({
     mutationFn: (ids?: string[]) =>
       apiRequest<{ ok: boolean }>("/api/notifications/read-all", {
@@ -152,26 +155,31 @@ export function useMarkAllNotificationsReadMutation() {
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.notifications });
+      void refreshUnreadNotificationsCount();
     },
   });
 }
 
 export function useDismissNotificationMutation() {
   const queryClient = useQueryClient();
+  const { refreshUnreadNotificationsCount } = useAuth();
   return useMutation({
     mutationFn: (id: string) => apiRequest<{ ok: boolean }>(`/api/notifications/${id}/dismiss`, { method: "POST" }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.notifications });
+      void refreshUnreadNotificationsCount();
     },
   });
 }
 
 export function useRunOverdueSweepMutation() {
   const queryClient = useQueryClient();
+  const { refreshUnreadNotificationsCount } = useAuth();
   return useMutation({
     mutationFn: () => apiRequest<{ ok: boolean; created?: number }>("/api/admin/jobs/overdue-sweep", { method: "POST" }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.notifications });
+      void refreshUnreadNotificationsCount();
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.sales.all });
       void queryClient.invalidateQueries({ queryKey: erpQueryKeys.purchases.all });
     },

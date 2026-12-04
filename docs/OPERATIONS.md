@@ -315,3 +315,22 @@ Confirmed directly from `isCacheableIdempotencyStatus()` in [idempotency.ts](fil
 - **On-demand Performance Instrumentation (off by default):**
   - Set `PERF_TIMING_ENABLED=true` to emit `Server-Timing` headers (`total`, `db`, `idemp*`) and structured `dbQueryCount` / `dbTimeMs` log fields per request.
   - Set `SLOW_QUERY_THRESHOLD_MS=100` to log queries exceeding 100 ms with normalized SQL (`db.slow_query`).
+
+---
+
+## 10. Frontend Request Budgets & Lazy-Bundle Guardrails
+
+The E2E suite enforces regression guardrails against eager unpaginated fetches, double-fetches during `BranchContext` startup, and accidental bundling of heavy export/scanner/observability libraries into the initial load:
+
+- [request-budget.spec.ts](file:///c:/Users/mohamed/Desktop/count-it-keep-it/e2e/request-budget.spec.ts): Measures hard-reload **API request counts** and **API payload byte budgets** across `/login` (`<= 1` call, `< 5 KB`), `/sales/invoices` (`<= 5` calls, `< 100 KB`), `/products` (`<= 5` calls, `< 100 KB`), `/purchases/vendors` (`<= 5` calls, `< 50 KB`), `/accounting/journal-entries` (`<= 6` calls), `/expenses` (`<= 5` calls, `< 80 KB`), and `/pos` (`<= 8` calls, no redundant initial `/api/pos/shifts/active`). It asserts **request counts and response sizes only — never wall-clock durations**, so slower CI runners never flake due to CPU variance.
+- [pagination-lazy-bundles.spec.ts](file:///c:/Users/mohamed/Desktop/count-it-keep-it/e2e/pagination-lazy-bundles.spec.ts): Asserts zero network requests or `<link rel="modulepreload">` tags matching `xlsx`, `jspdf`, `html2canvas`, `zxing`, or `@sentry` when landing on `/` (Dashboard) or `/pos`.
+
+### How to Update a Route Budget When Legitimately Needed
+
+If a new feature legitimately adds a required initial-load request on one of the guarded pages:
+
+1. **First rule out unnecessary eager fetches:** Move dialog-only data (dropdowns, tax codes, saved views, notifications) behind dialog/menu `open` state using `/options` endpoints or action triggers rather than page mount.
+2. **Reuse existing shell payloads or SQL joins:** Prefer extending `/api/auth/me` (lightweight counters) or joining display names in the paginated backend service rather than issuing another round-trip.
+3. **Update the guardrail explicitly:** In [request-budget.spec.ts](file:///c:/Users/mohamed/Desktop/count-it-keep-it/e2e/request-budget.spec.ts), adjust the target route's `toBeLessThanOrEqual(N)` count (and byte limit if needed) alongside a short inline comment explaining the new request and why it must load on initial paint.
+4. **Verify from a cold Vite cache:** Before committing, clear `frontend/node_modules/.vite` and run both `e2e/request-budget.spec.ts` and `e2e/pagination-lazy-bundles.spec.ts` 5 times consecutively from cold cache to prove determinism.
+5. **Re-benchmark the Slow 4G profile:** Rebuild (`npm run build`) and confirm no route regresses on initial payload size or waterfall depth.

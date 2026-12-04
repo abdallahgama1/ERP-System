@@ -8,15 +8,13 @@ import {
   switchCompanySchema,
   type ActiveSessionDto,
 } from "@erp/shared";
-import { and, desc, eq, gt, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   DEFAULT_COMPANY_ID,
   branches,
   companies,
   customRoles,
-  notifications,
-  notificationUserStates,
   passwordResetTokens,
   posTerminals,
   userBranches,
@@ -43,6 +41,7 @@ import { env, getAuthHardeningConfig } from "../config.ts";
 import { AppError, writeAuditLog } from "../db/helpers.ts";
 import { getDb } from "../db/index.ts";
 import { requireAuth } from "../middleware/auth.ts";
+import { countUnreadNotifications } from "./notifications.ts";
 import {
   assertNotLocked,
   clearAuthLockout,
@@ -137,36 +136,11 @@ export async function authRoutes(
       return { user: null };
     }
     const actor = req.authUser;
-    const db = getDb();
-    const branchFilter =
-      actor.role === "admin" || actor.branchScopeMode === "all"
-        ? undefined
-        : actor.branchIds.length > 0
-          ? or(isNull(notifications.branchId), inArray(notifications.branchId, actor.branchIds))
-          : isNull(notifications.branchId);
-    const notifConds: SQL[] = [
-      eq(notifications.companyId, actor.activeCompanyId),
-      or(isNull(notifications.userId), eq(notifications.userId, actor.id))!,
-      isNull(notificationUserStates.readAt),
-      isNull(notificationUserStates.dismissedAt),
-    ];
-    if (branchFilter) notifConds.push(branchFilter);
-
-    const [unreadRow] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(notifications)
-      .leftJoin(
-        notificationUserStates,
-        and(
-          eq(notificationUserStates.notificationId, notifications.id),
-          eq(notificationUserStates.userId, actor.id)
-        )
-      )
-      .where(and(...notifConds));
+    const unreadNotificationsCount = await countUnreadNotifications(getDb(), actor);
 
     return {
       user: actor,
-      unreadNotificationsCount: unreadRow?.count ?? 0,
+      unreadNotificationsCount,
       posSession: {
         terminalId: req.posTerminalId,
         isLocked: req.isTerminalLocked,

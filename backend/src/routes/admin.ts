@@ -889,10 +889,11 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
 
   app.post("/api/admin/jobs/overdue-sweep", { preHandler: requireRole("admin") }, async (req) => {
     const result = await runOverdueSweep(getDb(), req.authUser!, req.ip);
-    if (result.overdueInvoicesMarked > 0) eventBroadcaster.broadcast("sales_updated", { source: "overdue_sweep" });
-    if (result.overdueBillsMarked > 0) eventBroadcaster.broadcast("purchases_updated", { source: "overdue_sweep" });
+    const companyId = req.authUser!.activeCompanyId;
+    if (result.overdueInvoicesMarked > 0) eventBroadcaster.broadcast("sales_updated", { source: "overdue_sweep" }, companyId);
+    if (result.overdueBillsMarked > 0) eventBroadcaster.broadcast("purchases_updated", { source: "overdue_sweep" }, companyId);
     if (result.overdueInvoicesMarked > 0 || result.overdueBillsMarked > 0) {
-      eventBroadcaster.broadcast("notifications_updated", { source: "overdue_sweep" });
+      eventBroadcaster.broadcast("notifications_updated", { source: "overdue_sweep" }, companyId);
     }
     return result;
   });

@@ -29,6 +29,7 @@ import {
   type PosPaymentMethod,
 } from "@erp/shared";
 import { Button } from "@/components/ui/button";
+import { Toaster } from "@/components/ui/toaster";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useIdempotentAction } from "@/hooks/useIdempotentSubmit";
 import { Input } from "@/components/ui/input";
@@ -194,9 +195,7 @@ export default function PosRegister() {
         setSelectedTerminalId(preferred.id);
         setActiveShift(preferred.activeShift);
         await savePosState("selected_terminal_id", preferred.id);
-        if (preferred.activeShift) {
-          await savePosState(`active_shift:${preferred.id}`, preferred.activeShift);
-        }
+        await savePosState(`active_shift:${preferred.id}`, preferred.activeShift ?? null);
       }
     } catch {
       const cachedTerms = await loadPosState<PosTerminalDto[]>("terminals");
@@ -733,6 +732,7 @@ export default function PosRegister() {
 
   return (
     <div className="min-h-screen flex flex-col bg-muted/20">
+      <Toaster />
       {/* Top POS Command Bar */}
       <header className="sticky top-0 z-30 border-b bg-background px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -748,6 +748,14 @@ export default function PosRegister() {
               value={selectedTerminalId}
               onValueChange={async (id) => {
                 setSelectedTerminalId(id);
+                const chosen = terminals.find((tItem) => tItem.id === id);
+                if (chosen) {
+                  setActiveShift(chosen.activeShift);
+                  await savePosState(`active_shift:${id}`, chosen.activeShift ?? null);
+                } else {
+                  const cached = await loadPosState<PosShiftDto | null>(`active_shift:${id}`);
+                  setActiveShift(cached);
+                }
                 await savePosState("selected_terminal_id", id);
               }}
             >

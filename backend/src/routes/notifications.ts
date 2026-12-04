@@ -1,19 +1,54 @@
 import { encodeCursor } from "@erp/shared";
 import type { FastifyInstance } from "fastify";
-import { and, desc, eq, inArray, isNull, or, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { notifications, notificationUserStates } from "../../drizzle/schema.ts";
 import { AppError } from "../db/helpers.ts";
-import { getDb } from "../db/index.ts";
+import { getDb, type AppDatabase } from "../db/index.ts";
 import { requireAuth } from "../middleware/auth.ts";
 import { buildKeysetCondition, parseCursorOrThrow } from "../services/query-helpers.ts";
-import { actorCompanyId } from "../services/stock-locks.ts";
+import { actorCompanyId, type RequestActor } from "../services/stock-locks.ts";
 
 const batchReadSchema = z.object({
   ids: z.array(z.string().uuid()).optional(),
 });
 
+export async function countUnreadNotifications(db: AppDatabase, actor: RequestActor): Promise<number> {
+  const companyId = actorCompanyId(actor);
+  const branchFilter =
+    actor.role === "admin" || actor.branchScopeMode === "all"
+      ? undefined
+      : actor.branchIds.length > 0
+        ? or(isNull(notifications.branchId), inArray(notifications.branchId, actor.branchIds))
+        : isNull(notifications.branchId);
+  const conds: SQL[] = [
+    eq(notifications.companyId, companyId),
+    or(isNull(notifications.userId), eq(notifications.userId, actor.id))!,
+    isNull(notificationUserStates.readAt),
+    isNull(notificationUserStates.dismissedAt),
+  ];
+  if (branchFilter) conds.push(branchFilter);
+
+  const [row] = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(notifications)
+    .leftJoin(
+      notificationUserStates,
+      and(
+        eq(notificationUserStates.notificationId, notifications.id),
+        eq(notificationUserStates.userId, actor.id)
+      )
+    )
+    .where(and(...conds));
+
+  return row?.count ?? 0;
+}
+
 export async function notificationRoutes(app: FastifyInstance): Promise<void> {
+  app.get("/api/notifications/unread-count", { preHandler: requireAuth }, async (req) => {
+    const unreadCount = await countUnreadNotifications(getDb(), req.authUser!);
+    return { unreadCount };
+  });
   app.get("/api/notifications", { preHandler: requireAuth }, async (req) => {
     const actor = req.authUser!;
     const companyId = actorCompanyId(actor);
