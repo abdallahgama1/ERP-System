@@ -45,6 +45,7 @@ export interface ApiSalesOrder {
   id: string;
   soNumber: string;
   customerId: string;
+  customerName?: string;
   branchId: string;
   status: SalesOrderStatus;
   orderDate: string;
@@ -58,6 +59,8 @@ export interface ApiSalesOrder {
   lines: Array<{
     id: string;
     productId: string;
+    productName?: string;
+    productSku?: string;
     quantity: number;
     invoicedQty: number;
     unitPrice: number;
@@ -446,14 +449,21 @@ export interface CustomersPageFilters {
   q?: string;
 }
 
-export function useCustomerOptionsQuery(q?: string, enabled = true, limit = 100) {
+export function useCustomerOptionsQuery(
+  q?: string,
+  enabled = true,
+  limit = 100,
+  includeIds?: string[]
+) {
   const { user } = useAuth();
   const trimmed = q?.trim() ?? "";
+  const normalizedInclude = (includeIds ?? []).filter(Boolean).sort();
   const params = new URLSearchParams({ limit: String(limit) });
   if (trimmed) params.set("q", trimmed);
+  if (normalizedInclude.length > 0) params.set("includeIds", normalizedInclude.join(","));
 
   return useQuery({
-    queryKey: [...erpQueryKeys.sales.customers(), "options", { q: trimmed, limit }],
+    queryKey: [...erpQueryKeys.sales.customers(), "options", { q: trimmed, limit, includeIds: normalizedInclude }],
     queryFn: () => apiRequest<{ items: CustomerOptionDto[]; limit: number }>(`/api/customers/options?${params.toString()}`),
     enabled: Boolean(user) && enabled,
     staleTime: 60_000,
@@ -461,20 +471,22 @@ export function useCustomerOptionsQuery(q?: string, enabled = true, limit = 100)
 }
 
 export function useSalesOrderOptionsQuery(
-  filters: { branchId?: string; customerId?: string; status?: string; q?: string; limit?: number } = {},
+  filters: { branchId?: string; customerId?: string; status?: string; q?: string; limit?: number; includeIds?: string[] } = {},
   enabled = true
 ) {
   const { user } = useAuth();
   const limit = filters.limit ?? 100;
   const trimmed = filters.q?.trim() ?? "";
+  const normalizedInclude = (filters.includeIds ?? []).filter(Boolean).sort();
   const params = new URLSearchParams({ limit: String(limit) });
   if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
   if (filters.customerId) params.set("customerId", filters.customerId);
   if (filters.status && filters.status !== "all") params.set("status", filters.status);
   if (trimmed) params.set("q", trimmed);
+  if (normalizedInclude.length > 0) params.set("includeIds", normalizedInclude.join(","));
 
   return useQuery({
-    queryKey: [...erpQueryKeys.sales.orders(), "options", { ...filters, q: trimmed, limit }],
+    queryKey: [...erpQueryKeys.sales.orders(), "options", { ...filters, q: trimmed, limit, includeIds: normalizedInclude }],
     queryFn: () =>
       apiRequest<{ items: SalesOrderOptionDto[]; limit: number }>(`/api/sales-orders/options?${params.toString()}`),
     enabled: Boolean(user) && enabled,

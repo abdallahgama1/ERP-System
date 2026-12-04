@@ -23,6 +23,7 @@ import { ConfirmDeleteDialog } from "@/components/ConfirmDeleteDialog";
 import { PossibleDuplicateDialog, type PossibleDuplicateWarning } from "@/components/PossibleDuplicateDialog";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useActionLocks, useIdempotentAction } from "@/hooks/useIdempotentSubmit";
+import { CustomerCombobox } from "@/components/sales/CustomerCombobox";
 import { ProductSelector } from "@/components/purchases/ProductSelector";
 import { TrackingLinePicker, type LotAllocationDraft } from "@/components/tracking/TrackingLinePicker";
 import { EnterpriseDataTable, type EnterpriseColumn } from "@/components/EnterpriseDataTable";
@@ -92,6 +93,11 @@ export default function Invoices() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [customerId, setCustomerId] = useState<string | null>(null);
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [debouncedCustomerSearch, setDebouncedCustomerSearch] = useState("");
+  const [productSearch, setProductSearch] = useState("");
+  const [debouncedProductSearch, setDebouncedProductSearch] = useState("");
   const [soId, setSoId] = useState<string>("none");
   const [invoiceDate, setInvoiceDate] = useState(today());
   const [dueDate, setDueDate] = useState(addDays(30));
@@ -106,6 +112,16 @@ export default function Invoices() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedCustomerSearch(customerSearch), 150);
+    return () => window.clearTimeout(timer);
+  }, [customerSearch]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedProductSearch(productSearch), 150);
+    return () => window.clearTimeout(timer);
+  }, [productSearch]);
+
   const { data: invoicesPage, isLoading: isInvoicesLoading } = useSalesInvoicesPageQuery({
     page,
     pageSize: 25,
@@ -114,13 +130,29 @@ export default function Invoices() {
     q: searchQuery,
   });
 
+  const selectedCustomerIds = useMemo(() => (customerId ? [customerId] : []), [customerId]);
+  const selectedProductIds = useMemo(
+    () => Array.from(new Set(lines.map((l) => l.productId).filter(Boolean))),
+    [lines]
+  );
+  const selectedSoIds = useMemo(() => (soId !== "none" ? [soId] : []), [soId]);
+
   // Lightweight options loaded lazily ONLY when the Create Invoice dialog is open
-  const { data: customerOptionsRes } = useCustomerOptionsQuery("", dialogOpen);
-  const { data: productOptionsRes } = useProductOptionsQuery({ branchId: effectiveBranchId }, dialogOpen);
+  const { data: customerOptionsRes, isFetching: isCustomersFetching } = useCustomerOptionsQuery(
+    debouncedCustomerSearch,
+    dialogOpen,
+    100,
+    selectedCustomerIds
+  );
+  const { data: productOptionsRes } = useProductOptionsQuery(
+    { branchId: effectiveBranchId, q: debouncedProductSearch, includeIds: selectedProductIds },
+    dialogOpen
+  );
   const { data: soOptionsRes } = useSalesOrderOptionsQuery(
     {
       branchId: activeBranchId !== "all" ? activeBranchId : undefined,
       customerId: customerId ?? undefined,
+      includeIds: selectedSoIds,
     },
     dialogOpen
   );
@@ -250,11 +282,19 @@ export default function Invoices() {
     [soOptions, invoicedSoIds, customerId, customerMap],
   );
 
-  const currency = customers.find(c => c.id === customerId)?.currency || settings.currency;
+  const activeCustomer =
+    customers.find((c) => c.id === customerId) ??
+    (selectedCustomer?.id === customerId ? selectedCustomer : undefined);
+  const currency = activeCustomer?.currency || settings.currency;
   const fmt = (n: number, cur = currency) => formatMoney(n, cur || settings.currency);
 
   const resetForm = () => {
     setCustomerId(null);
+    setSelectedCustomer(null);
+    setCustomerSearch("");
+    setDebouncedCustomerSearch("");
+    setProductSearch("");
+    setDebouncedProductSearch("");
     setSoId("none");
     setInvoiceDate(today());
     setDueDate(addDays(30));
@@ -264,6 +304,9 @@ export default function Invoices() {
 
   const pickCustomer = (customer: Customer) => {
     setCustomerId(customer.id);
+    setSelectedCustomer(customer);
+    setCustomerSearch("");
+    setDebouncedCustomerSearch("");
     setSoId("none");
     setDueDate(addDays(customer.paymentTerms === "NET15" ? 15 : customer.paymentTerms === "COD" ? 0 : 30));
   };
@@ -274,18 +317,31 @@ export default function Invoices() {
     const opt = soOptions.find(o => o.id === value);
     if (!opt) return;
     setCustomerId(opt.customerId);
+    const matchedCust = customerMap.get(opt.customerId);
+    if (matchedCust) setSelectedCustomer(matchedCust);
     void apiRequest<{ salesOrders: ApiSalesOrder[] }>(
       `/api/sales-orders?q=${encodeURIComponent(opt.soNumber)}&page=1&pageSize=5`
     ).then((res) => {
       const matched = (res.salesOrders ?? []).find((o) => o.id === opt.id);
       if (!matched) return;
+      if (matched.customerName && !customerMap.has(opt.customerId)) {
+        setSelectedCustomer({
+          id: opt.customerId,
+          displayName: matched.customerName,
+          customerType: "business",
+          currency: settings.currency === "SAR" || settings.currency === "AED" || settings.currency === "EGP" ? settings.currency : "USD",
+          paymentTerms: "NET30",
+          createdAt: "",
+          updatedAt: "",
+        });
+      }
       setLines(
         (matched.lines ?? []).map((i) => {
           const p = productMap.get(i.productId);
           return {
             productId: i.productId,
-            product_name: p?.product_name ?? "",
-            product_sku: p?.product_sku ?? "",
+            product_name: i.productName || p?.product_name || "",
+            product_sku: i.productSku || p?.product_sku || "",
             quantity: i.invoicedQty > 0 ? i.invoicedQty : i.quantity,
             unitPrice: i.unitPrice,
             taxPercent: i.taxRate,
@@ -307,7 +363,7 @@ export default function Invoices() {
   const [duplicatePaymentWarning, setDuplicatePaymentWarning] = useState<PossibleDuplicateWarning | null>(null);
 
   const createInvoiceAction = useIdempotentAction(async (confirmDuplicate: boolean = false) => {
-    const customer = customers.find(c => c.id === customerId);
+    const customer = activeCustomer;
     if (!customer) {
       toast({ title: t("invoices.selectCustomer", "Select a customer"), variant: "destructive" });
       return;
@@ -597,22 +653,15 @@ export default function Invoices() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-2">
               <Label>{t("invoices.customer", "Customer")}</Label>
-              <Select
-                value={customerId ? String(customerId) : ""}
-                onValueChange={value => {
-                  const customer = customers.find(c => c.id === value);
-                  if (customer) pickCustomer(customer);
-                }}
-              >
-                <SelectTrigger aria-label={t("invoices.customer", "Customer")}>
-                  <SelectValue placeholder={t("salesOrders.selectCustomer")} />
-                </SelectTrigger>
-                <SelectContent>
-                  {customers.map(c => (
-                    <SelectItem key={c.id} value={String(c.id)}>{c.displayName}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <CustomerCombobox
+                customers={customers}
+                value={customerId}
+                selectedLabel={activeCustomer?.displayName}
+                ariaLabel={t("invoices.customer", "Customer")}
+                onSearchChange={setCustomerSearch}
+                isLoading={isCustomersFetching}
+                onSelect={pickCustomer}
+              />
             </div>
             <div className="space-y-2">
               <Label>{t("salesOrders.soNumber")}</Label>
@@ -642,6 +691,7 @@ export default function Invoices() {
             <Label>{t("invoices.lineItems", "Line Items")}</Label>
             <ProductSelector
               products={products}
+              onSearchChange={setProductSearch}
               onSelect={p =>
                 setLines(prev => [
                   ...prev,

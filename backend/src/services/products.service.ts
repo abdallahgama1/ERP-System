@@ -71,7 +71,7 @@ export async function listProductOptions(
     );
   }
 
-  const prodRows = await db
+  const baseRows = await db
     .select({
       id: products.id,
       sku: products.sku,
@@ -90,6 +90,30 @@ export async function listProductOptions(
     .where(and(...conds))
     .orderBy(asc(products.name), asc(products.id))
     .limit(query.limit);
+
+  const missingIds = (query.includeIds ?? []).filter((id) => !baseRows.some((r) => r.id === id));
+  const includedRows =
+    missingIds.length > 0
+      ? await db
+          .select({
+            id: products.id,
+            sku: products.sku,
+            barcode: products.barcode,
+            name: products.name,
+            unit: products.unit,
+            sellingPrice: products.sellingPrice,
+            itemType: products.itemType,
+            trackingMode: products.trackingMode,
+            trackLots: products.trackLots,
+            trackSerials: products.trackSerials,
+            requiresExpiry: products.requiresExpiry,
+            pickingStrategy: products.pickingStrategy,
+          })
+          .from(products)
+          .where(and(eq(products.companyId, companyId), inArray(products.id, missingIds)))
+      : [];
+
+  const prodRows = [...includedRows, ...baseRows].slice(0, query.limit + includedRows.length);
 
   let qtyByProduct: Map<string, number> | null = null;
   if (query.branchId && prodRows.length > 0) {

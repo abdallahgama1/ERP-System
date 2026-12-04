@@ -157,6 +157,18 @@ export function buildOffsetPageInfo(page: number, pageSize: number, total: numbe
 export const OPTIONS_DEFAULT_LIMIT = 50;
 export const OPTIONS_MAX_LIMIT = 100;
 
+const optionalIncludeIdsQuery = z.preprocess((v) => {
+  if (v === undefined || v === null || v === "") return undefined;
+  const rawList = Array.isArray(v)
+    ? v
+    : String(v)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+  if (rawList.length === 0) return undefined;
+  return Array.from(new Set(rawList));
+}, z.array(z.string().uuid()).max(20).optional());
+
 export const optionsQuerySchema = z.object({
   q: optionalSearchQuery,
   search: optionalSearchQuery,
@@ -164,6 +176,7 @@ export const optionsQuerySchema = z.object({
   customerId: optionalUuidQuery,
   vendorId: optionalUuidQuery,
   status: optionalFilterQuery,
+  includeIds: optionalIncludeIdsQuery,
   limit: z.coerce.number().int().min(1).max(OPTIONS_MAX_LIMIT).optional().default(OPTIONS_DEFAULT_LIMIT),
 });
 export type OptionsQuery = z.infer<typeof optionsQuerySchema>;

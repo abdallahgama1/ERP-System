@@ -10,12 +10,14 @@ import type { Product } from "@/types";
 interface ProductSelectorProps {
   products: Product[];
   onSelect: (product: Product) => void;
+  onSearchChange?: (query: string) => void;
   disabled?: boolean;
 }
 
 export const ProductSelector = ({
   products,
   onSelect,
+  onSearchChange,
   disabled = false,
 }: ProductSelectorProps) => {
   const { t } = useTranslation();
@@ -29,11 +31,13 @@ export const ProductSelector = ({
 
   useEffect(() => {
     if (searchQuery.trim() && products.length > 0) {
+      const qLower = searchQuery.toLowerCase();
       const filtered = products
         .filter(
           (product) =>
-            product.product_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            product.product_sku.toLowerCase().includes(searchQuery.toLowerCase())
+            product.product_name.toLowerCase().includes(qLower) ||
+            product.product_sku.toLowerCase().includes(qLower) ||
+            (product.barcode?.toLowerCase().includes(qLower) ?? false)
         )
         .slice(0, 10);
 
@@ -49,6 +53,7 @@ export const ProductSelector = ({
   const handleSelect = (product: Product) => {
     onSelect(product);
     setSearchQuery("");
+    onSearchChange?.("");
     setShowSuggestions(false);
   };
 
@@ -85,7 +90,11 @@ export const ProductSelector = ({
         <Input
           ref={inputRef}
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            setSearchQuery(val);
+            onSearchChange?.(val);
+          }}
           onKeyDown={handleKeyDown}
           onFocus={() => searchQuery && setShowSuggestions(filteredProducts.length > 0)}
           onBlur={() => setTimeout(() => setShowSuggestions(false), 200)}
@@ -98,11 +107,14 @@ export const ProductSelector = ({
       {showSuggestions && (
         <ul
           ref={listRef}
+          role="listbox"
           className="absolute z-50 mt-1 w-full rounded-md border bg-popover p-1 shadow-lg"
         >
           {filteredProducts.map((product, index) => (
             <li
               key={product.productId}
+              role="option"
+              aria-selected={index === selectedIndex}
               className={cn(
                 "flex cursor-pointer items-center gap-3 rounded-sm px-3 py-2 text-sm",
                 index === selectedIndex

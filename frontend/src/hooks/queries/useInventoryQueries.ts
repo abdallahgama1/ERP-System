@@ -425,18 +425,24 @@ export interface ProductsPageFilters {
 }
 
 export function useProductOptionsQuery(
-  filters: { branchId?: string; q?: string; limit?: number } = {},
+  filters: { branchId?: string; q?: string; limit?: number; includeIds?: string[] } = {},
   enabled = true
 ) {
   const { user } = useAuth();
   const limit = filters.limit ?? 100;
   const trimmed = filters.q?.trim() ?? "";
+  const normalizedInclude = (filters.includeIds ?? []).filter(Boolean).sort();
   const params = new URLSearchParams({ limit: String(limit) });
   if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
   if (trimmed) params.set("q", trimmed);
+  if (normalizedInclude.length > 0) params.set("includeIds", normalizedInclude.join(","));
 
   return useQuery({
-    queryKey: [...erpQueryKeys.inventory.products(), "options", { branchId: filters.branchId ?? "all", q: trimmed, limit }],
+    queryKey: [
+      ...erpQueryKeys.inventory.products(),
+      "options",
+      { branchId: filters.branchId ?? "all", q: trimmed, limit, includeIds: normalizedInclude },
+    ],
     queryFn: () =>
       apiRequest<{ items: ProductOptionDto[]; limit: number }>(`/api/products/options?${params.toString()}`),
     enabled: Boolean(user) && enabled,

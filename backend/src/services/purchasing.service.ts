@@ -153,7 +153,24 @@ export async function listVendorOptions(
     .orderBy(asc(vendors.name), asc(vendors.id))
     .limit(query.limit);
 
-  return { items: rows, limit: query.limit };
+  const missingIds = (query.includeIds ?? []).filter((id) => !rows.some((r) => r.id === id));
+  if (missingIds.length === 0) {
+    return { items: rows, limit: query.limit };
+  }
+
+  const includedRows = await db
+    .select({
+      id: vendors.id,
+      code: vendors.code,
+      name: vendors.name,
+      currency: vendors.currency,
+      paymentTermsDays: vendors.paymentTermsDays,
+    })
+    .from(vendors)
+    .where(and(eq(vendors.companyId, companyId), inArray(vendors.id, missingIds)));
+
+  const items = [...includedRows, ...rows].slice(0, query.limit + includedRows.length);
+  return { items, limit: query.limit };
 }
 
 export async function listPurchaseOrderOptions(
@@ -199,7 +216,26 @@ export async function listPurchaseOrderOptions(
     .orderBy(desc(purchaseOrders.createdAt), desc(purchaseOrders.id))
     .limit(query.limit);
 
-  return { items: rows, limit: query.limit };
+  const missingIds = (query.includeIds ?? []).filter((id) => !rows.some((r) => r.id === id));
+  if (missingIds.length === 0) {
+    return { items: rows, limit: query.limit };
+  }
+
+  const incConds: SQL[] = [eq(purchaseOrders.companyId, companyId), inArray(purchaseOrders.id, missingIds)];
+  if (scopeCond) incConds.push(scopeCond);
+  const includedRows = await db
+    .select({
+      id: purchaseOrders.id,
+      poNumber: purchaseOrders.poNumber,
+      vendorId: purchaseOrders.vendorId,
+      branchId: purchaseOrders.branchId,
+      status: purchaseOrders.status,
+    })
+    .from(purchaseOrders)
+    .where(and(...incConds));
+
+  const items = [...includedRows, ...rows].slice(0, query.limit + includedRows.length);
+  return { items, limit: query.limit };
 }
 
 export async function createVendor(
@@ -485,14 +521,30 @@ export async function listPurchaseOrders(
   const headers = rows as Array<typeof purchaseOrders.$inferSelect>;
   if (headers.length === 0) return { items: [], purchaseOrders: [], pageInfo };
 
-  const lines = await db
-    .select()
-    .from(purchaseOrderLines)
-    .where(inArray(purchaseOrderLines.poId, headers.map((h) => h.id)));
-  const linesMap = groupByKey(lines, (l) => l.poId);
+  const uniqueVendorIds = Array.from(new Set(headers.map((h) => h.vendorId)));
+  const [vendRows, lineRows] = await Promise.all([
+    uniqueVendorIds.length > 0
+      ? db
+          .select({ id: vendors.id, name: vendors.name })
+          .from(vendors)
+          .where(and(eq(vendors.companyId, companyId), inArray(vendors.id, uniqueVendorIds)))
+      : Promise.resolve([]),
+    db
+      .select({
+        line: purchaseOrderLines,
+        productName: products.name,
+        productSku: products.sku,
+      })
+      .from(purchaseOrderLines)
+      .leftJoin(products, and(eq(products.id, purchaseOrderLines.productId), eq(products.companyId, companyId)))
+      .where(inArray(purchaseOrderLines.poId, headers.map((h) => h.id))),
+  ]);
+  const vendorNameMap = new Map(vendRows.map((v) => [v.id, v.name]));
+  const linesMap = groupByKey(lineRows, (r) => r.line.poId);
 
   const items = headers.map((po) => ({
     ...po,
+    vendorName: vendorNameMap.get(po.vendorId) ?? "",
     fxRate: num(po.fxRate),
     subtotal: num(po.subtotal),
     taxTotal: num(po.taxTotal),
@@ -500,8 +552,10 @@ export async function listPurchaseOrders(
     orderDate: po.orderDate.toISOString(),
     expectedDate: po.expectedDate?.toISOString() ?? null,
     createdAt: po.createdAt.toISOString(),
-    lines: (linesMap.get(po.id) ?? []).map((l) => ({
+    lines: (linesMap.get(po.id) ?? []).map(({ line: l, productName, productSku }) => ({
       ...l,
+      productName: productName ?? l.description ?? "",
+      productSku: productSku ?? "",
       quantity: num(l.quantity),
       receivedQty: num(l.receivedQty),
       unitCost: num(l.unitCost),

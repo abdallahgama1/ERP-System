@@ -29,6 +29,7 @@ import { VendorCombobox } from "@/components/purchases/VendorCombobox";
 import { ProductSelector } from "@/components/purchases/ProductSelector";
 import { downloadPurchaseOrderPdf, printPurchaseOrder } from "@/lib/pdf/purchaseOrderPdf";
 import type { Vendor, PurchaseOrder, PurchaseOrderItem, Product } from "@/types";
+import { useVendorOptionsQuery } from "@/hooks/queries/usePurchasingQueries";
 import { usePurchasingScope } from "@/hooks/queries/usePurchasingScope";
 import { useInventoryScope } from "@/hooks/queries/useInventoryScope";
 import { useSettings } from "@/contexts/SettingsContext";
@@ -50,7 +51,7 @@ const PurchaseOrderForm = () => {
   const navigate = useNavigate();
   const { orderId } = useParams();
   const { toast } = useToast();
-  const { vendors, purchaseOrders, createPurchaseOrder, updatePurchaseOrder, nextPoNumber } = usePurchasingScope({ vendors: true, purchaseOrders: true, products: true });
+  const { purchaseOrders, createPurchaseOrder, updatePurchaseOrder, nextPoNumber } = usePurchasingScope({ purchaseOrders: true, products: true });
   const { products } = useInventoryScope({ products: true });
   const { settings, taxCodes } = useSettings();
   const defaultTaxRate = useMemo(
@@ -65,6 +66,33 @@ const PurchaseOrderForm = () => {
 
   // Form state
   const [selectedVendor, setSelectedVendor] = useState<Vendor | null>(null);
+  const [vendorSearch, setVendorSearch] = useState("");
+  const [debouncedVendorSearch, setDebouncedVendorSearch] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedVendorSearch(vendorSearch), 150);
+    return () => window.clearTimeout(timer);
+  }, [vendorSearch]);
+
+  const selectedVendorIds = useMemo(() => (selectedVendor?.id ? [selectedVendor.id] : []), [selectedVendor?.id]);
+  const { data: vendorOptionsRes, isFetching: isVendorsFetching } = useVendorOptionsQuery(
+    debouncedVendorSearch,
+    true,
+    100,
+    selectedVendorIds
+  );
+  const vendors = useMemo<Vendor[]>(
+    () =>
+      (vendorOptionsRes?.items ?? []).map((v) => ({
+        id: v.id,
+        displayName: v.name,
+        currency: v.currency === "SAR" || v.currency === "AED" || v.currency === "EGP" ? v.currency : "USD",
+        paymentTerms: v.paymentTermsDays <= 0 ? "COD" : v.paymentTermsDays <= 15 ? "NET15" : "NET30",
+        payablesBalance: 0,
+        createdAt: "",
+        updatedAt: "",
+      })),
+    [vendorOptionsRes]
+  );
   const [orderDate, setOrderDate] = useState(new Date().toISOString().split("T")[0]);
   const [expectedDate, setExpectedDate] = useState("");
   const [referenceNumber, setReferenceNumber] = useState("");
@@ -368,7 +396,15 @@ const PurchaseOrderForm = () => {
               <VendorCombobox
                 vendors={vendors}
                 value={selectedVendor?.id ?? null}
-                onSelect={setSelectedVendor}
+                selectedLabel={selectedVendor?.displayName ?? existingPO?.vendorName}
+                ariaLabel={t("purchaseOrders.vendor")}
+                onSearchChange={setVendorSearch}
+                isLoading={isVendorsFetching}
+                onSelect={(v) => {
+                  setSelectedVendor(v);
+                  setVendorSearch("");
+                  setDebouncedVendorSearch("");
+                }}
                 disabled={isLocked}
               />
             </div>

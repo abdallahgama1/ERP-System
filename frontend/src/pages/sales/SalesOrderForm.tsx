@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useLocation, Link } from "react-router-dom";
 import { ArrowLeft, Trash2, Save, CheckCircle } from "lucide-react";
@@ -10,6 +10,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
+import { useCustomerOptionsQuery } from "@/hooks/queries/useSalesQueries";
 import { useSalesScope } from "@/hooks/queries/useSalesScope";
 import { useInventoryScope } from "@/hooks/queries/useInventoryScope";
 import { useSettings } from "@/contexts/SettingsContext";
@@ -18,7 +19,7 @@ import { CustomerCombobox } from "@/components/sales/CustomerCombobox";
 import { ProductSelector } from "@/components/purchases/ProductSelector";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useIdempotentAction } from "@/hooks/useIdempotentSubmit";
-import type { SalesOrderItem } from "@/types";
+import type { Customer, SalesOrderItem } from "@/types";
 
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -30,7 +31,7 @@ const SalesOrderForm = () => {
   const location = useLocation();
   const isEditRoute = location.pathname.endsWith("/edit");
 
-  const { customers, salesOrders, createSalesOrder, updateSalesOrder, confirmSalesOrder, nextSoNumber } = useSalesScope({ customers: true, salesOrders: true, products: true });
+  const { salesOrders, createSalesOrder, updateSalesOrder, confirmSalesOrder, nextSoNumber } = useSalesScope({ salesOrders: true, products: true });
   const { products, branches, branchProducts } = useInventoryScope({ products: true });
   const { settings, taxCodes } = useSettings();
   const defaultTaxRate = useMemo(
@@ -42,6 +43,9 @@ const SalesOrderForm = () => {
   const readOnly = Boolean(existing) && (!isEditRoute || existing?.status !== "Draft");
 
   const [customerId, setCustomerId] = useState<string | null>(existing?.customerId ?? null);
+  const [selectedCustomerName, setSelectedCustomerName] = useState<string>(existing?.customerName ?? "");
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [debouncedCustomerSearch, setDebouncedCustomerSearch] = useState("");
   const [branchId, setBranchId] = useState<string | null>(existing?.branchId ?? branches[0]?.branchId ?? null);
   const [orderDate, setOrderDate] = useState(existing?.orderDate ?? today());
   const [expectedShipDate, setExpectedShipDate] = useState(existing?.expectedShipDate ?? today());
@@ -49,6 +53,54 @@ const SalesOrderForm = () => {
   const [internalNotes, setInternalNotes] = useState(existing?.internalNotes ?? "");
   const [terms, setTerms] = useState(existing?.termsAndConditions ?? "");
   const [items, setItems] = useState<SalesOrderItem[]>(existing?.items ?? []);
+  const hydratedOrderIdRef = useRef<string | null>(existing?.id ?? null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedCustomerSearch(customerSearch), 150);
+    return () => window.clearTimeout(timer);
+  }, [customerSearch]);
+
+  useEffect(() => {
+    if (!existing || hydratedOrderIdRef.current === existing.id) return;
+    hydratedOrderIdRef.current = existing.id;
+    setCustomerId(existing.customerId);
+    setSelectedCustomerName(existing.customerName || "");
+    setBranchId(existing.branchId);
+    setOrderDate(existing.orderDate);
+    setExpectedShipDate(existing.expectedShipDate);
+    setReferenceNumber(existing.referenceNumber ?? "");
+    setInternalNotes(existing.internalNotes ?? "");
+    setTerms(existing.termsAndConditions ?? "");
+    setItems(existing.items);
+  }, [existing]);
+
+  useEffect(() => {
+    if (!branchId && branches.length > 0) {
+      setBranchId(branches[0]?.branchId ?? null);
+    }
+  }, [branchId, branches]);
+
+  const selectedCustomerIds = useMemo(() => (customerId ? [customerId] : []), [customerId]);
+  const { data: customerOptionsRes, isFetching: isCustomersFetching } = useCustomerOptionsQuery(
+    debouncedCustomerSearch,
+    true,
+    100,
+    selectedCustomerIds
+  );
+
+  const customers = useMemo<Customer[]>(
+    () =>
+      (customerOptionsRes?.items ?? []).map((c) => ({
+        id: c.id,
+        displayName: c.name,
+        customerType: "business",
+        currency: c.currency === "SAR" || c.currency === "AED" || c.currency === "EGP" ? c.currency : "USD",
+        paymentTerms: c.paymentTermsDays <= 0 ? "COD" : c.paymentTermsDays <= 15 ? "NET15" : "NET30",
+        createdAt: "",
+        updatedAt: "",
+      })),
+    [customerOptionsRes]
+  );
 
   const branchStock = (productId: string) =>
     branchProducts.find((bp) => bp.productId === productId && bp.branchId === branchId)?.quantity ?? 0;
@@ -71,7 +123,7 @@ const SalesOrderForm = () => {
 
   const buildPayload = () => ({
     customerId: customerId!,
-    customerName: customers.find((c) => c.id === customerId)?.displayName ?? "",
+    customerName: customers.find((c) => c.id === customerId)?.displayName || selectedCustomerName || "",
     branchId: branchId!,
     branchName: branches.find((b) => b.branchId === branchId)?.branch_name ?? "",
     orderDate,
@@ -137,7 +189,16 @@ const SalesOrderForm = () => {
             <CustomerCombobox
               customers={customers}
               value={customerId}
-              onSelect={(c) => setCustomerId(c.id)}
+              selectedLabel={selectedCustomerName || existing?.customerName}
+              ariaLabel={t("salesOrders.customer")}
+              onSearchChange={setCustomerSearch}
+              isLoading={isCustomersFetching}
+              onSelect={(c) => {
+                setCustomerId(c.id);
+                setSelectedCustomerName(c.displayName);
+                setCustomerSearch("");
+                setDebouncedCustomerSearch("");
+              }}
               disabled={readOnly}
             />
           </div>

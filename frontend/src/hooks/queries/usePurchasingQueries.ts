@@ -42,6 +42,7 @@ export interface ApiPO {
   id: string;
   poNumber: string;
   vendorId: string;
+  vendorName?: string;
   branchId: string;
   status: PurchaseOrderStatus;
   orderDate: string;
@@ -55,6 +56,8 @@ export interface ApiPO {
   lines: Array<{
     id: string;
     productId: string;
+    productName?: string;
+    productSku?: string;
     quantity: number;
     receivedQty: number;
     unitCost: number;
@@ -444,14 +447,21 @@ export interface VendorsPageFilters {
   q?: string;
 }
 
-export function useVendorOptionsQuery(q?: string, enabled = true, limit = 100) {
+export function useVendorOptionsQuery(
+  q?: string,
+  enabled = true,
+  limit = 100,
+  includeIds?: string[]
+) {
   const { user } = useAuth();
   const trimmed = q?.trim() ?? "";
+  const normalizedInclude = (includeIds ?? []).filter(Boolean).sort();
   const params = new URLSearchParams({ limit: String(limit) });
   if (trimmed) params.set("q", trimmed);
+  if (normalizedInclude.length > 0) params.set("includeIds", normalizedInclude.join(","));
 
   return useQuery({
-    queryKey: [...erpQueryKeys.purchases.vendors(), "options", { q: trimmed, limit }],
+    queryKey: [...erpQueryKeys.purchases.vendors(), "options", { q: trimmed, limit, includeIds: normalizedInclude }],
     queryFn: () =>
       apiRequest<{ items: VendorOptionDto[]; limit: number }>(`/api/vendors/options?${params.toString()}`),
     enabled: Boolean(user) && enabled,
@@ -460,20 +470,22 @@ export function useVendorOptionsQuery(q?: string, enabled = true, limit = 100) {
 }
 
 export function usePurchaseOrderOptionsQuery(
-  filters: { branchId?: string; vendorId?: string; status?: string; q?: string; limit?: number } = {},
+  filters: { branchId?: string; vendorId?: string; status?: string; q?: string; limit?: number; includeIds?: string[] } = {},
   enabled = true
 ) {
   const { user } = useAuth();
   const limit = filters.limit ?? 100;
   const trimmed = filters.q?.trim() ?? "";
+  const normalizedInclude = (filters.includeIds ?? []).filter(Boolean).sort();
   const params = new URLSearchParams({ limit: String(limit) });
   if (filters.branchId && filters.branchId !== "all") params.set("branchId", filters.branchId);
   if (filters.vendorId) params.set("vendorId", filters.vendorId);
   if (filters.status && filters.status !== "all") params.set("status", filters.status);
   if (trimmed) params.set("q", trimmed);
+  if (normalizedInclude.length > 0) params.set("includeIds", normalizedInclude.join(","));
 
   return useQuery({
-    queryKey: [...erpQueryKeys.purchases.orders(), "options", { ...filters, q: trimmed, limit }],
+    queryKey: [...erpQueryKeys.purchases.orders(), "options", { ...filters, q: trimmed, limit, includeIds: normalizedInclude }],
     queryFn: () =>
       apiRequest<{ items: PurchaseOrderOptionDto[]; limit: number }>(
         `/api/purchase-orders/options?${params.toString()}`

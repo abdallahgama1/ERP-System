@@ -176,18 +176,35 @@ export async function listSalesInvoices(
 
 export async function getSalesInvoiceById(db: AppDatabase, actor: RequestActor, id: string) {
   const companyId = actorCompanyId(actor);
-  const [inv] = await db
-    .select()
+  const [row] = await db
+    .select({
+      inv: salesInvoices,
+      customerName: customers.name,
+      soNumber: salesOrders.soNumber,
+    })
     .from(salesInvoices)
+    .leftJoin(customers, and(eq(customers.id, salesInvoices.customerId), eq(customers.companyId, companyId)))
+    .leftJoin(salesOrders, and(eq(salesOrders.id, salesInvoices.soId), eq(salesOrders.companyId, companyId)))
     .where(and(eq(salesInvoices.id, id), eq(salesInvoices.companyId, companyId)))
     .limit(1);
-  if (!inv) throw new AppError(404, "Invoice not found", "NOT_FOUND");
+  if (!row) throw new AppError(404, "Invoice not found", "NOT_FOUND");
+  const { inv, customerName, soNumber } = row;
   assertBranchAccess(actor, inv.branchId);
 
-  const lines = await db.select().from(salesInvoiceLines).where(eq(salesInvoiceLines.invoiceId, inv.id));
+  const lineRows = await db
+    .select({
+      line: salesInvoiceLines,
+      productName: products.name,
+      productSku: products.sku,
+    })
+    .from(salesInvoiceLines)
+    .leftJoin(products, and(eq(products.id, salesInvoiceLines.productId), eq(products.companyId, companyId)))
+    .where(eq(salesInvoiceLines.invoiceId, inv.id));
 
   return {
     ...inv,
+    customerName: customerName ?? "",
+    soNumber: soNumber ?? null,
     fxRate: num(inv.fxRate),
     subtotal: num(inv.subtotal),
     taxTotal: num(inv.taxTotal),
@@ -198,8 +215,10 @@ export async function getSalesInvoiceById(db: AppDatabase, actor: RequestActor, 
     invoiceDate: inv.invoiceDate.toISOString(),
     dueDate: inv.dueDate.toISOString(),
     createdAt: inv.createdAt.toISOString(),
-    lines: lines.map((l) => ({
+    lines: lineRows.map(({ line: l, productName, productSku }) => ({
       ...l,
+      productName: productName ?? l.description ?? "",
+      productSku: productSku ?? "",
       quantity: num(l.quantity),
       unitPrice: num(l.unitPrice),
       unitCostSnapshot: num(l.unitCostSnapshot),
