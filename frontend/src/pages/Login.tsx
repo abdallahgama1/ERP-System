@@ -1,9 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { ShieldCheck } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { apiRequest } from "@/lib/api-client";
+import {
+  prefetchAuthChunks,
+  prefetchBackOfficeShell,
+  scheduleLoginIdlePrefetch,
+} from "@/lib/chunkPrefetch";
 import { Button } from "@/components/ui/button";
 import { SubmitButton } from "@/components/ui/submit-button";
 import { useIdempotentAction } from "@/hooks/useIdempotentSubmit";
@@ -21,6 +26,10 @@ export default function Login() {
   const { login, mfaRequired, verifyMfaLogin, clearMfaChallenge } = useAuth();
   const navigate = useNavigate();
   const { t } = useTranslation();
+
+  useEffect(() => {
+    return scheduleLoginIdlePrefetch();
+  }, []);
 
   const loginAction = useIdempotentAction(async () => {
     const result = await login(email, password);
@@ -191,6 +200,7 @@ export default function Login() {
                     type="email"
                     placeholder="john.doe@example.com"
                     value={email}
+                    onFocus={prefetchBackOfficeShell}
                     onChange={(e) => setEmail(e.target.value)}
                     required
                   />
@@ -210,6 +220,7 @@ export default function Login() {
                     id="password"
                     type="password"
                     value={password}
+                    onFocus={prefetchBackOfficeShell}
                     onChange={(e) => setPassword(e.target.value)}
                     required
                   />
@@ -225,7 +236,12 @@ export default function Login() {
               </form>
               <div className="mt-4 text-center text-sm">
                 {t("auth.noAccount")}{" "}
-                <Link to="/signup" className="text-primary hover:underline">
+                <Link
+                  to="/signup"
+                  className="text-primary hover:underline"
+                  onMouseEnter={prefetchAuthChunks}
+                  onFocus={prefetchAuthChunks}
+                >
                   {t("auth.signUp")}
                 </Link>
               </div>

@@ -1,7 +1,5 @@
 import { lazy, Suspense, type ReactNode } from "react";
-import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
-import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
 import type { PermissionAction, PermissionModule } from "@erp/shared";
@@ -13,37 +11,59 @@ import { ProtectedRoute } from "./components/ProtectedRoute";
 import { RequirePermission } from "./components/auth/RequirePermission";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import Login from "./pages/Login";
+import {
+  loadAppLayout,
+  loadBranches,
+  loadCustomers,
+  loadDashboard,
+  loadExpenses,
+  loadInvoices,
+  loadJournalEntries,
+  loadPosRegister,
+  loadProducts,
+  loadPurchaseOrderForm,
+  loadPurchaseOrders,
+  loadResetPassword,
+  loadSalesOrderForm,
+  loadSalesOrders,
+  loadSignup,
+  loadVendorBills,
+  loadVendors,
+  prefetchRouteForPathname,
+} from "./lib/chunkPrefetch";
 
-const AppLayout = lazy(() =>
-  import("./components/layout/AppLayout").then((m) => ({ default: m.AppLayout }))
-);
-const Signup = lazy(() => import("./pages/Signup"));
-const ResetPassword = lazy(() => import("./pages/ResetPassword"));
+if (typeof window !== "undefined") {
+  prefetchRouteForPathname(window.location.pathname);
+}
+
+const AppLayout = lazy(loadAppLayout);
+const Signup = lazy(loadSignup);
+const ResetPassword = lazy(loadResetPassword);
 const NotFound = lazy(() => import("./pages/NotFound"));
 
-const Dashboard = lazy(() => import("./pages/Dashboard"));
-const Products = lazy(() => import("./pages/Products"));
-const Branches = lazy(() => import("./pages/Branches"));
+const Dashboard = lazy(loadDashboard);
+const Products = lazy(loadProducts);
+const Branches = lazy(loadBranches);
 const BranchDetail = lazy(() => import("./pages/BranchDetail"));
 const Sessions = lazy(() => import("./pages/Sessions"));
 const SessionDetail = lazy(() => import("./pages/SessionDetail"));
 const Users = lazy(() => import("./pages/Users"));
 const Profile = lazy(() => import("./pages/Profile"));
 const Settings = lazy(() => import("./pages/Settings"));
-const Vendors = lazy(() => import("./pages/purchases/Vendors"));
-const PurchaseOrders = lazy(() => import("./pages/purchases/PurchaseOrders"));
-const PurchaseOrderForm = lazy(() => import("./pages/purchases/PurchaseOrderForm"));
+const Vendors = lazy(loadVendors);
+const PurchaseOrders = lazy(loadPurchaseOrders);
+const PurchaseOrderForm = lazy(loadPurchaseOrderForm);
 const PurchaseReceives = lazy(() => import("./pages/purchases/PurchaseReceives"));
 const PurchaseReceiveForm = lazy(() => import("./pages/purchases/PurchaseReceiveForm"));
 const VendorDetail = lazy(() => import("./pages/purchases/VendorDetail"));
-const VendorBills = lazy(() => import("./pages/purchases/VendorBills"));
+const VendorBills = lazy(loadVendorBills);
 const PurchaseReturns = lazy(() => import("./pages/purchases/PurchaseReturns"));
 const PaymentsMade = lazy(() => import("./pages/purchases/PaymentsMade"));
-const Customers = lazy(() => import("./pages/sales/Customers"));
+const Customers = lazy(loadCustomers);
 const CustomerDetail = lazy(() => import("./pages/sales/CustomerDetail"));
-const SalesOrders = lazy(() => import("./pages/sales/SalesOrders"));
-const SalesOrderForm = lazy(() => import("./pages/sales/SalesOrderForm"));
-const Invoices = lazy(() => import("./pages/sales/Invoices"));
+const SalesOrders = lazy(loadSalesOrders);
+const SalesOrderForm = lazy(loadSalesOrderForm);
+const Invoices = lazy(loadInvoices);
 const RetainerInvoices = lazy(() => import("./pages/sales/RetainerInvoices"));
 const ReceivedPayments = lazy(() => import("./pages/sales/ReceivedPayments"));
 const SalesReturns = lazy(() => import("./pages/sales/SalesReturns"));
@@ -74,15 +94,15 @@ const Brands = lazy(() => import("./pages/taxonomy/Brands"));
 const UnitsOfMeasure = lazy(() => import("./pages/taxonomy/UnitsOfMeasure"));
 const ChartOfAccounts = lazy(() => import("./pages/accounting/ChartOfAccounts"));
 const CostCenters = lazy(() => import("./pages/accounting/CostCenters"));
-const JournalEntries = lazy(() => import("./pages/accounting/JournalEntries"));
+const JournalEntries = lazy(loadJournalEntries);
 const FiscalPeriods = lazy(() => import("./pages/accounting/FiscalPeriods"));
 const FinancialStatements = lazy(() => import("./pages/accounting/FinancialStatements"));
 const FixedAssets = lazy(() => import("./pages/accounting/FixedAssets"));
 const AccountingSetupHealth = lazy(() => import("./pages/accounting/AccountingSetupHealth"));
 const AccountingReconciliation = lazy(() => import("./pages/accounting/AccountingReconciliation"));
 const TreasuryAccounts = lazy(() => import("./pages/treasury/TreasuryAccounts"));
-const Expenses = lazy(() => import("./pages/expenses/Expenses"));
-const PosRegister = lazy(() => import("./pages/pos/PosRegister"));
+const Expenses = lazy(loadExpenses);
+const PosRegister = lazy(loadPosRegister);
 
 const PageLoader = () => (
   <div className="flex items-center justify-center min-h-[40vh]">
@@ -214,10 +234,8 @@ const App = () => (
           <BranchProvider>
             <SettingsProvider>
               <PermissionsProvider>
-                <TooltipProvider>
-                  <Toaster />
-                  <Sonner />
-                  <Routes>
+                <Sonner />
+                <Routes>
                     <Route path="/login" element={<Login />} />
                     <Route
                       path="/signup"
@@ -259,8 +277,7 @@ const App = () => (
                         </ProtectedRoute>
                       }
                     />
-                  </Routes>
-                </TooltipProvider>
+                </Routes>
               </PermissionsProvider>
             </SettingsProvider>
           </BranchProvider>
